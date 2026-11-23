@@ -1,0 +1,77 @@
+{
+  "name": "pi-durable-agui",
+  "version": "0.1.0",
+  "description": "Projection, replay, and HTTP/SSE adapter from @earendil-works/pi-durable to the AG-UI protocol",
+  "license": "MIT",
+  "author": "Wei Tao",
+  "keywords": [
+    "pi-durable",
+    "pi-agent",
+    "ag-ui",
+    "agui",
+    "streaming",
+    "sse",
+    "durable-execution",
+    "ai",
+    "agent",
+    "human-in-the-loop"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "src",
+    "!src/__tests__",
+    "README.md",
+    "CHANGELOG.md",
+    "LICENSE"
+  ],
+  "sideEffects": false,
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "rm -rf dist && tsc --build --force",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p tsconfig.test.json",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "pnpm run build"
+  },
+  "dependencies": {
+    "@ag-ui/core": "^1.0.5",
+    "zod": "^4.0.0"
+  },
+  "peerDependencies": {
+    "@earendil-works/chord": "^1.6.0",
+    "@earendil-works/pi-ai": "^1.6.0",
+    "@earendil-works/pi-durable": "^1.6.0"
+  },
+  "devDependencies": {
+    "@ag-ui/client": "^1.0.5",
+    "@ag-ui/encoder": "^1.0.5",
+    "@earendil-works/chord": "1.6.0",
+    "@earendil-works/pi-ai": "1.6.0",
+    "@earendil-works/pi-durable": "1.6.0",
+    "@earendil-works/pi-schema": "1.6.0",
+    "@types/node": "^22.10.0",
+    "rxjs": "7.8.1",
+    "typescript": "^6.0.2",
+    "vitest": "^4.1.10"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/taoche/pi-durable-agui.git"
+  },
+  "homepage": "https://github.com/taoche/pi-durable-agui#readme",
+  "bugs": {
+    "url": "https://github.com/taoche/pi-durable-agui/issues"
+  }
+}
