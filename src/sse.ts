@@ -71,20 +71,21 @@ export type SseResponseOptions = {
   readonly stripOptions?: StripToSpecOptions;
   /**
    * Called when the HTTP client disconnects/cancels the stream. Does NOT abort the underlying
-   * durable run; the caller may use this to close only the SSE subscription.
+   * durable run; the caller may use this to release only the SSE subscription.
    */
   readonly onCancel?: () => void;
 };
 
 /**
- * Encodes an `AsyncIterable` of AG-UI `Event` or `StoredAguiEvent` values into a Web Fetch
- * `Response` with `text/event-stream` framing, `id:` cursors, and strict spec stripping.
+ * Pull-based Web Streams SSE encoder: only advances `source` when the consumer has downstream
+ * backpressure capacity (`pull`), preventing unbounded buffering for slow HTTP clients.
  */
 export function toSseResponse(
   source: AsyncIterable<Event | StoredAguiEvent>,
   options: SseResponseOptions = {},
 ): Response {
   let cancelled = false;
+  let sentRetry = false;
   let iterator: AsyncIterator<Event | StoredAguiEvent> | undefined;
   let heartbeatTimer: ReturnType<typeof setInterval> | undefined;
 
@@ -95,46 +96,53 @@ export function toSseResponse(
     }
   };
 
-  const body = new ReadableStream<Uint8Array>({
-    start(controller) {
-      if (options.heartbeatMs !== undefined && options.heartbeatMs > 0) {
-        heartbeatTimer = setInterval(() => {
-          if (!cancelled) {
-            try {
-              controller.enqueue(encodeSseComment("keep-alive"));
-            } catch {
-              stopHeartbeat();
+  const body = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        iterator = source[Symbol.asyncIterator]();
+        if (options.heartbeatMs !== undefined && options.heartbeatMs > 0) {
+          heartbeatTimer = setInterval(() => {
+            if (!cancelled && (controller.desiredSize ?? 0) > 0) {
+              try {
+                controller.enqueue(encodeSseComment("keep-alive"));
+              } catch {
+                stopHeartbeat();
+              }
             }
+          }, options.heartbeatMs);
+          if (typeof heartbeatTimer.unref === "function") {
+            heartbeatTimer.unref();
           }
-        }, options.heartbeatMs);
-        if (typeof heartbeatTimer.unref === "function") {
-          heartbeatTimer.unref();
         }
-      }
-
-      void (async () => {
+      },
+      async pull(controller) {
+        if (cancelled || iterator === undefined) {
+          return;
+        }
         try {
-          iterator = source[Symbol.asyncIterator]();
-          let sentRetry = false;
-          while (!cancelled) {
-            const next = await iterator.next();
-            if (next.done || cancelled) {
-              break;
-            }
-            const item = next.value;
-            const event = isStoredAguiEvent(item) ? item.event : item;
-            const id = isStoredAguiEvent(item) ? item.cursor : undefined;
-            const retryMs = !sentRetry ? options.retryMs : undefined;
-            sentRetry = true;
-            controller.enqueue(
-              encodeSseEvent(event, {
-                ...(id !== undefined ? { id } : {}),
-                ...(retryMs !== undefined ? { retryMs } : {}),
-                ...(options.stripOptions !== undefined ? { stripOptions: options.stripOptions } : {}),
-              }),
-            );
+          const next = await iterator.next();
+          if (cancelled) {
+            return;
           }
+          if (next.done) {
+            stopHeartbeat();
+            controller.close();
+            return;
+          }
+          const item = next.value;
+          const event = isStoredAguiEvent(item) ? item.event : item;
+          const id = isStoredAguiEvent(item) ? item.cursor : undefined;
+          const retryMs = !sentRetry ? options.retryMs : undefined;
+          sentRetry = true;
+          controller.enqueue(
+            encodeSseEvent(event, {
+              ...(id !== undefined ? { id } : {}),
+              ...(retryMs !== undefined ? { retryMs } : {}),
+              ...(options.stripOptions !== undefined ? { stripOptions: options.stripOptions } : {}),
+            }),
+          );
         } catch (error) {
+          stopHeartbeat();
           if (!cancelled) {
             const message = error instanceof Error ? error.message : String(error);
             controller.enqueue(
@@ -145,30 +153,25 @@ export function toSseResponse(
                   code: "stream_error",
                 },
                 {
-                  ...(options.stripOptions !== undefined ? { stripOptions: options.stripOptions } : {}),
+                  ...(options.stripOptions !== undefined
+                    ? { stripOptions: options.stripOptions }
+                    : {}),
                 },
               ),
             );
-          }
-        } finally {
-          stopHeartbeat();
-          if (!cancelled) {
-            try {
-              controller.close();
-            } catch {
-              // Stream already closed or errored by consumer cancel.
-            }
+            controller.close();
           }
         }
-      })();
+      },
+      async cancel() {
+        cancelled = true;
+        stopHeartbeat();
+        options.onCancel?.();
+        await iterator?.return?.();
+      },
     },
-    cancel() {
-      cancelled = true;
-      stopHeartbeat();
-      options.onCancel?.();
-      void iterator?.return?.();
-    },
-  });
+    new CountQueuingStrategy({ highWaterMark: 16 }),
+  );
 
   return new Response(body, {
     status: options.status ?? 200,
@@ -184,7 +187,7 @@ export type ParsedSseFrame = {
   readonly event: Event;
 };
 
-/** Parses an SSE text payload (or chunk sequence) into `{ id, event }` frames. */
+/** Parses an SSE text payload into `{ id, event }` frames. */
 export function parseSseFrames(payload: string): ParsedSseFrame[] {
   const frames: ParsedSseFrame[] = [];
   const blocks = payload.split(/\r?\n\r?\n/);

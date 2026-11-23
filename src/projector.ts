@@ -19,6 +19,7 @@ import type {
   Usage as PiUsage,
 } from "@earendil-works/pi-ai";
 import type {
+  ContextView,
   ConversationView,
   EntryRecord,
   LiveState,
@@ -31,7 +32,8 @@ import {
   type DurableEventOptions,
 } from "./durableEvents.js";
 import {
-  entryMessageId,
+  assistantTaskMessageId,
+  canonicalMessageIdForEntry,
   modelMessagesOf,
   piContentToAgui,
   piUsageToAguiTokenUsage,
@@ -49,6 +51,8 @@ export type PiDurableChange =
       readonly kind: "snapshot";
       readonly view: ConversationView;
       readonly fullEntries?: readonly EntryRecord[];
+      /** Authoritative ContextView from `conversation.context()`. Preferred over `fullEntries` when present. */
+      readonly contextView?: ContextView;
       /** Emit `MESSAGES_SNAPSHOT` immediately from the snapshot. Default: true. */
       readonly emitMessagesSnapshot?: boolean;
     }
@@ -61,6 +65,12 @@ export type PiDurableChange =
        */
       readonly ops?: readonly Op[];
       readonly fullEntries?: readonly EntryRecord[];
+      /** Authoritative ContextView supplied when a `head` or `edits` rewrite is observed. */
+      readonly contextView?: ContextView;
+    }
+  | {
+      readonly kind: "context_snapshot";
+      readonly contextView: ContextView;
     }
   | {
       readonly kind: "task_graph";
@@ -127,6 +137,7 @@ type LaneState = {
   activeMessage: boolean;
   messageId: string;
   currentTurnKey: string | undefined;
+  emittedMessageIds: Set<string>;
   syntheticTurn: number;
   textOpen: boolean;
   sentBlockText: Map<number, string>;
@@ -161,6 +172,7 @@ function createLaneState(
     activeMessage: false,
     messageId: "",
     currentTurnKey: undefined,
+    emittedMessageIds: new Set(),
     syntheticTurn: 0,
     textOpen: false,
     sentBlockText: new Map(),
@@ -412,6 +424,7 @@ export class PiDurableAguiProjector {
     this.closeReasoning(lane, out);
     if (!lane.textOpen) {
       lane.textOpen = true;
+      lane.emittedMessageIds.add(lane.messageId);
       out.push(
         attachSubagent(
           {
@@ -447,6 +460,7 @@ export class PiDurableAguiProjector {
       }
       this.closeText(lane, out);
       lane.openReasoning.add(contentIndex);
+      lane.emittedMessageIds.add(lane.messageId);
       out.push(
         attachSubagent(
           {
@@ -490,6 +504,7 @@ export class PiDurableAguiProjector {
       return;
     }
     lane.startedToolCalls.add(toolCallId);
+    lane.emittedMessageIds.add(lane.messageId);
     this.closeReasoning(lane, out);
     this.closeText(lane, out);
     out.push(
@@ -567,11 +582,15 @@ export class PiDurableAguiProjector {
   }
 
   private liveMessageId(lane: LaneState, live: LiveState, attempt: number): string {
+    if (live.run !== undefined) {
+      const canonical = assistantTaskMessageId(live.run.taskId, lane.subagentRunId);
+      if (attempt === 1 || !lane.emittedMessageIds.has(canonical)) {
+        return canonical;
+      }
+      return `${canonical}-a${attempt}`;
+    }
     const prefix =
       lane.subagentRunId === undefined ? this.runId : `${this.runId}-${lane.subagentRunId}`;
-    if (live.run !== undefined) {
-      return `msg-${prefix}-t${live.run.turns}-a${attempt}`;
-    }
     lane.syntheticTurn += 1;
     return `msg-${prefix}-m${lane.syntheticTurn}-a${attempt}`;
   }
@@ -606,11 +625,20 @@ export class PiDurableAguiProjector {
   private finishAssistantEntry(
     lane: LaneState,
     out: Event[],
-    entryId: number,
+    entry: EntryRecord,
     message: PiAssistantMessage,
+    indexInEntry: number,
+    totalInEntry: number,
   ): void {
+    const canonicalId = canonicalMessageIdForEntry(
+      entry,
+      message,
+      indexInEntry,
+      totalInEntry,
+      lane.subagentRunId,
+    );
     if (!lane.activeMessage) {
-      this.openMessage(lane, out, entryMessageId(entryId), undefined, message);
+      this.openMessage(lane, out, canonicalId, undefined, message);
     } else {
       this.syncAssistantMessage(lane, out, message);
     }
@@ -800,6 +828,7 @@ export class PiDurableAguiProjector {
     lane: LaneState,
     view: ConversationView,
     fullEntries: readonly EntryRecord[] | undefined,
+    contextView: ContextView | undefined,
     out: Event[],
   ): void {
     const entries = fullEntries ?? view.entries;
@@ -807,8 +836,11 @@ export class PiDurableAguiProjector {
     const allKnown = this.sortedKnownEntries(lane);
     const currentHeadId = this.latestHeadId(allKnown);
     const headChanged = currentHeadId !== undefined && currentHeadId !== lane.lastHeadEntryId;
+    const hasNewEdits = entries.some(
+      (entry) => !lane.seenEntries.has(entry.id) && entry.edits !== undefined && entry.edits.length > 0,
+    );
 
-    if (headChanged || hadRewrite) {
+    if (headChanged || hadRewrite || hasNewEdits) {
       lane.lastHeadEntryId = currentHeadId;
       for (const entry of entries) {
         lane.seenEntries.add(entry.id);
@@ -822,9 +854,9 @@ export class PiDurableAguiProjector {
         }
         this.closeLaneOpenSpans(lane, out);
         out.push(
-          projectMessagesSnapshot(active, {
+          projectMessagesSnapshot(contextView ?? active, {
             includeReasoning: this.includeReasoningInSnapshot,
-            activeOnly: false,
+            activeOnly: contextView === undefined,
             timestamp: this.now(),
           }),
         );
@@ -835,9 +867,14 @@ export class PiDurableAguiProjector {
           continue;
         }
         lane.seenEntries.add(entry.id);
-        for (const message of modelMessagesOf(entry)) {
+        const modelMessages = modelMessagesOf(entry);
+        for (let idx = 0; idx < modelMessages.length; idx += 1) {
+          const message = modelMessages[idx];
+          if (message === undefined) {
+            continue;
+          }
           if (message.role === "assistant") {
-            this.finishAssistantEntry(lane, out, entry.id, message);
+            this.finishAssistantEntry(lane, out, entry, message, idx, modelMessages.length);
             if (this.terminated) {
               return;
             }
@@ -907,6 +944,7 @@ export class PiDurableAguiProjector {
     options: {
       readonly upToEntryId?: number;
       readonly fullEntries?: readonly EntryRecord[];
+      readonly contextView?: ContextView;
       readonly emitMessagesSnapshot?: boolean;
     } = {},
   ): Event[] {
@@ -937,9 +975,9 @@ export class PiDurableAguiProjector {
 
     if (options.emitMessagesSnapshot === true) {
       out.push(
-        projectMessagesSnapshot(active, {
+        projectMessagesSnapshot(options.contextView ?? active, {
           includeReasoning: this.includeReasoningInSnapshot,
-          activeOnly: false,
+          activeOnly: options.contextView === undefined,
           timestamp: this.now(),
         }),
       );
@@ -976,9 +1014,9 @@ export class PiDurableAguiProjector {
         }
         if (change.emitMessagesSnapshot ?? true) {
           out.push(
-            projectMessagesSnapshot(active, {
+            projectMessagesSnapshot(change.contextView ?? active, {
               includeReasoning: this.includeReasoningInSnapshot,
-              activeOnly: false,
+              activeOnly: change.contextView === undefined,
               timestamp: this.now(),
             }),
           );
@@ -990,7 +1028,24 @@ export class PiDurableAguiProjector {
       }
 
       case "view": {
-        this.projectLaneView(this.rootLane, change.view, change.fullEntries, out);
+        this.projectLaneView(
+          this.rootLane,
+          change.view,
+          change.fullEntries,
+          change.contextView,
+          out,
+        );
+        break;
+      }
+
+      case "context_snapshot": {
+        this.closeLaneOpenSpans(this.rootLane, out);
+        out.push(
+          projectMessagesSnapshot(change.contextView, {
+            includeReasoning: this.includeReasoningInSnapshot,
+            timestamp: this.now(),
+          }),
+        );
         break;
       }
 
@@ -1037,7 +1092,7 @@ export class PiDurableAguiProjector {
           subLane = createLaneState(change.subagentRunId, this.durableOptions);
           this.subagentLanes.set(change.subagentRunId, subLane);
         }
-        this.projectLaneView(subLane, change.view, undefined, out);
+        this.projectLaneView(subLane, change.view, undefined, undefined, out);
         break;
       }
 

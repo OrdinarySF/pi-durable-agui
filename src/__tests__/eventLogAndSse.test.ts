@@ -2,18 +2,18 @@ import { EventType, type Event } from "@ag-ui/core";
 import { describe, expect, it } from "vitest";
 
 import {
-  DurableDocEventLog,
   MemoryEventLog,
   followEventLog,
+  formatCursor,
   parseCursor,
+  parseCursorDetails,
   type StoredAguiEvent,
 } from "../eventLog.js";
 import { extractReplayCursor, formatSseEvent, parseSseFrames, toSseResponse } from "../sse.js";
-import { createTestDurableRuntime } from "./testHarness.js";
 
 describe("EventLog & SSE cursor replay", () => {
-  it("persists before notifying subscribers and replays strictly after cursor with zero duplicates or gaps", async () => {
-    const log = new MemoryEventLog();
+  it("persists before notifying subscribers and replays strictly after epoch cursor with zero duplicates or gaps", async () => {
+    const log = new MemoryEventLog({ epoch: "ep1" });
     const observedDuringNotify: number[] = [];
 
     const unsub = log.subscribe("t1", (rec) => {
@@ -28,13 +28,14 @@ describe("EventLog & SSE cursor replay", () => {
     unsub();
 
     expect(observedDuringNotify).toEqual([1, 2, 3]);
-    expect(await log.latestCursor("t1")).toBe("3");
+    expect(await log.latestCursor("t1")).toBe("v1.ep1.3");
+    expect(log.subscriberCount("t1")).toBe(0);
 
-    // Reconnect from cursor "2": should receive seq 3 (historical) + seq 4,5 (live), never 1 or 2.
+    // Reconnect from cursor "v1.ep1.2": should receive seq 3 (historical) + seq 4,5 (live).
     const replayed: StoredAguiEvent[] = [];
     const followPromise = (async () => {
       for await (const rec of followEventLog(log, "t1", {
-        fromCursor: "2",
+        fromCursor: "v1.ep1.2",
         stopAfter: (r) => r.event.type === EventType.RUN_FINISHED,
       })) {
         replayed.push(rec);
@@ -49,31 +50,42 @@ describe("EventLog & SSE cursor replay", () => {
     await followPromise;
 
     expect(replayed.map((r) => r.seq)).toEqual([3, 4, 5]);
-    expect(replayed.map((r) => r.event.type)).toEqual([
-      EventType.TEXT_MESSAGE_CONTENT,
-      EventType.TEXT_MESSAGE_END,
-      EventType.RUN_FINISHED,
-    ]);
+    expect(log.subscriberCount("t1")).toBe(0);
   });
 
-  it("persists events inside Pi Durable storage via DurableDocEventLog", async () => {
-    const runtime = createTestDurableRuntime();
-    try {
-      const log = new DurableDocEventLog({ resolveConversation: runtime.resolveThread });
-      const persisted = await log.append("thread-doc", "run-1", [
-        { type: EventType.RUN_STARTED, threadId: "thread-doc", runId: "run-1" },
-        { type: EventType.TEXT_MESSAGE_START, messageId: "m1", role: "assistant" },
-      ]);
-      expect(persisted.map((p) => p.cursor)).toEqual(["1", "2"]);
-      expect(await log.latestCursor("thread-doc")).toBe("2");
+  it("detects cross-epoch (restart) and ring-eviction cursors and triggers onResync cleanly", async () => {
+    const log = new MemoryEventLog({ epoch: "ep2", maxEventsPerThread: 3 });
 
-      const after1 = await log.readAfter("thread-doc", "1");
-      expect(after1).toHaveLength(1);
-      expect(after1[0]?.cursor).toBe("2");
-      expect(after1[0]?.event.type).toBe(EventType.TEXT_MESSAGE_START);
-    } finally {
-      await runtime.close();
+    await log.append("t1", "r1", [
+      { type: EventType.RUN_STARTED, threadId: "t1", runId: "r1" },
+      { type: EventType.TEXT_MESSAGE_START, messageId: "m1", role: "assistant" },
+      { type: EventType.TEXT_MESSAGE_CONTENT, messageId: "m1", delta: "a" },
+      { type: EventType.TEXT_MESSAGE_CONTENT, messageId: "m1", delta: "b" },
+      { type: EventType.TEXT_MESSAGE_END, messageId: "m1" },
+    ]);
+
+    // Old epoch cursor -> epoch_mismatch
+    expect(await log.readAfterChecked("t1", formatCursor(2, "ep1"))).toEqual({
+      kind: "resync_required",
+      reason: "epoch_mismatch",
+      latestCursor: "v1.ep2.5",
+    });
+
+    // Evicted cursor in same epoch -> evicted (only seq 3,4,5 retained)
+    expect(await log.readAfterChecked("t1", formatCursor(1, "ep2"))).toEqual({
+      kind: "resync_required",
+      reason: "evicted",
+      latestCursor: "v1.ep2.5",
+    });
+
+    // Cursor right at eviction boundary (seq 2 -> next is 3) -> ok!
+    const valid = await log.readAfterChecked("t1", formatCursor(2, "ep2"));
+    expect(valid.kind).toBe("ok");
+    if (valid.kind === "ok") {
+      expect(valid.records.map((r) => r.seq)).toEqual([3, 4, 5]);
     }
+
+    expect(parseCursorDetails("v1.ep2.5")).toEqual({ kind: "seq", epoch: "ep2", seq: 5 });
   });
 
   it("formats SSE frames with id: cursors, strips non-spec fields, and parses Last-Event-ID / ?from=", async () => {

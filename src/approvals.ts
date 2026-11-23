@@ -1,11 +1,44 @@
 import type { Interrupt, ResumeEntry } from "@ag-ui/core";
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
-import { defineDoc, type Conversation, type Harness } from "@earendil-works/pi-durable";
+import {
+  defineDoc,
+  defineSignal,
+  type Conversation,
+  type Harness,
+  type SignalToken,
+  type TaskId,
+  type ToolExecutionApi,
+  type ToolPark,
+} from "@earendil-works/pi-durable";
 
 export type ApprovalDecision = "approved" | "declined";
 
+export type ApprovalSignalPayload = {
+  readonly decision: ApprovalDecision;
+  readonly payload?: JsonValue;
+};
+
+/**
+ * Native Pi Durable signal delivered to a parked tool task (`ToolPark`) when a human resolves
+ * or cancels an AG-UI approval interrupt.
+ */
+export const ApprovalSignal: SignalToken<ApprovalSignalPayload> = defineSignal({
+  name: "pi-durable-agui.approval",
+  version: 1,
+  schema: {
+    type: "object",
+    properties: {
+      decision: { enum: ["approved", "declined"] },
+      payload: {},
+    },
+    required: ["decision"],
+  },
+}) as SignalToken<ApprovalSignalPayload>;
+
 export type HeldApprovalCall = {
+  /** Tool task ID waiting on `ApprovalSignal` (when using native `ToolPark`). */
+  readonly taskId?: TaskId;
   readonly toolName: string;
   readonly input: JsonValue;
   readonly message?: string;
@@ -18,8 +51,9 @@ export type HeldApprovalCall = {
 export type HeldApprovalCalls = Readonly<Record<string, HeldApprovalCall>>;
 
 /**
- * Conversation-scoped durable approval ledger. Gated tools record pending calls here and await
- * a decision commit, so approval waits survive process restarts.
+ * Conversation-scoped durable approval registry. Stores AG-UI interrupt metadata (`toolName`,
+ * `input`, `message`, `responseSchema`, `expiresAt`, and `taskId`) while the tool task sleeps
+ * durably via native `ToolPark` + `ApprovalSignal` (zero held JS promises across restarts).
  */
 export const ApprovalsDoc = defineDoc<{ calls: Record<string, HeldApprovalCall> }>({
   kind: "pi-durable-agui.approvals",
@@ -41,6 +75,72 @@ export function approvalCallIdFromInterruptId(interruptId: string): string | und
 
 export function approvalInterruptIdForCall(callId: string): string {
   return `${APPROVAL_INTERRUPT_PREFIX}${callId}`;
+}
+
+export type RequestToolApprovalOptions = {
+  readonly toolName: string;
+  readonly input: JsonValue;
+  readonly message?: string;
+  readonly responseSchema?: Record<string, JsonValue>;
+  /** Optional absolute deadline in Harness clock ms (`api.now() + timeoutMs`). */
+  readonly until?: number;
+};
+
+export type ToolApprovalOutcome =
+  | Extract<ToolPark, { readonly sleep: unknown }>
+  | {
+      readonly decision: ApprovalDecision;
+      readonly payload?: JsonValue;
+      readonly expired?: true;
+    };
+
+/**
+ * Native suspendable HITL approval helper for Pi Durable tools.
+ * - If `ApprovalSignal` has already arrived for `api.callId`, returns the committed decision.
+ * - Otherwise registers AG-UI interrupt metadata in `ApprovalsDoc` and returns a `ToolPark`
+ *   sleeping on `ApprovalSignal.key(api.callId)`, holding zero in-memory invocations and
+ *   consuming zero `TaskRecord.restarts` across process crashes/restarts.
+ */
+export async function requestToolApproval(
+  api: Pick<ToolExecutionApi, "callId" | "conversationId" | "taskId" | "commit" | "readSignal">,
+  options: RequestToolApprovalOptions,
+  context: Context,
+): Promise<ToolApprovalOutcome> {
+  const signalState = await api.readSignal(ApprovalSignal, api.callId, context);
+  if (signalState !== undefined) {
+    if ("expired" in signalState) {
+      return { decision: "declined", expired: true };
+    }
+    return {
+      decision: signalState.value.decision,
+      ...(signalState.value.payload !== undefined ? { payload: signalState.value.payload } : {}),
+    };
+  }
+
+  const expiresAt =
+    options.until !== undefined ? new Date(options.until).toISOString() : undefined;
+
+  await api.commit(async (tx) => {
+    const doc = await tx.doc(ApprovalsDoc, api.conversationId);
+    if (doc.calls[api.callId] === undefined) {
+      doc.calls[api.callId] = {
+        taskId: api.taskId,
+        toolName: options.toolName,
+        input: options.input,
+        ...(options.message !== undefined ? { message: options.message } : {}),
+        ...(options.responseSchema !== undefined ? { responseSchema: options.responseSchema } : {}),
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+        decision: null,
+      };
+    }
+  }, context);
+
+  return {
+    sleep: {
+      signals: [ApprovalSignal.key(api.callId)],
+      ...(options.until !== undefined ? { until: options.until } : {}),
+    },
+  };
 }
 
 export function toApprovalInterrupt(callId: string, call: HeldApprovalCall): Interrupt {
@@ -100,7 +200,9 @@ export async function readHeldApprovals(
   return snapshot?.calls ?? {};
 }
 
-export type ApprovalCheckResult = { readonly ok: true } | { readonly ok: false; readonly error: string };
+export type ApprovalCheckResult =
+  | { readonly ok: true }
+  | { readonly ok: false; readonly error: string };
 
 export async function checkApprovalRequest(
   harness: Harness,
@@ -132,6 +234,10 @@ export async function checkApprovalRequest(
   return { ok: true };
 }
 
+/**
+ * Atomically records each approval decision in `ApprovalsDoc` and delivers `ApprovalSignal`
+ * to any parked tool task (`call.taskId`) in the same Pi Durable commit.
+ */
 export async function commitApprovalDecisions(
   conversation: Conversation,
   resume: readonly ResumeEntry[],
@@ -146,9 +252,20 @@ export async function commitApprovalDecisions(
       }
       const call = doc.calls[callId];
       if (call !== undefined && call.decision === null) {
-        call.decision = isResumeApproved(entry) ? "approved" : "declined";
-        if (entry.payload !== undefined) {
-          call.payload = JSON.parse(JSON.stringify(entry.payload)) as JsonValue;
+        const decision: ApprovalDecision = isResumeApproved(entry) ? "approved" : "declined";
+        const payload =
+          entry.payload !== undefined
+            ? (JSON.parse(JSON.stringify(entry.payload)) as JsonValue)
+            : undefined;
+        call.decision = decision;
+        if (payload !== undefined) {
+          call.payload = payload;
+        }
+        if (call.taskId !== undefined) {
+          await tx.signal(call.taskId, ApprovalSignal, callId, {
+            decision,
+            ...(payload !== undefined ? { payload } : {}),
+          });
         }
       }
     }

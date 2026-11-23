@@ -28,8 +28,8 @@ import {
 import { openNodeJsonlStorage } from "@earendil-works/pi-durable/storage/jsonl/node";
 import { num, obj, str } from "@earendil-works/pi-schema";
 
-import { ApprovalsDoc, type ApprovalDecision } from "../approvals.js";
-import type { DurableConversationHandle } from "../eventLog.js";
+import { requestToolApproval } from "../approvals.js";
+import type { DurableConversationHandle } from "../controller.js";
 
 export const TEST_PROVIDER = "test-stub";
 export const TEST_MODEL_ID = "stub-model";
@@ -365,44 +365,15 @@ export function createTestRegistry(hooks?: { readonly onToolRun?: (name: string)
     replay: "safe",
     executionMode: "sequential",
     execute: async (args, api, context) => {
-      await api.commit(async (tx) => {
-        const doc = await tx.doc(ApprovalsDoc, api.conversationId);
-        doc.calls[api.callId] ??= {
-          toolName: "gated_action",
-          input: args,
-          decision: null,
-        };
-      }, context);
-
-      const watch = await api.watchDoc(ApprovalsDoc, api.conversationId, context);
-      if (watch === undefined) {
-        throw new Error("Missing ApprovalsDoc");
+      const outcome = await requestToolApproval(
+        api,
+        { toolName: "gated_action", input: args },
+        context,
+      );
+      if ("sleep" in outcome) {
+        return outcome;
       }
-
-      const decision = await new Promise<ApprovalDecision>((resolve, reject) => {
-        const current = watch.value.calls[api.callId]?.decision;
-        if (current) {
-          resolve(current);
-          return;
-        }
-        context.abortSignal?.addEventListener(
-          "abort",
-          () => reject(new Error("Approval wait aborted")),
-          { once: true },
-        );
-        watch.start(async (call) => {
-          if (call.kind !== "value") {
-            reject(new Error(String(call.error)));
-            return;
-          }
-          const next = call.value.calls[api.callId]?.decision;
-          if (next) {
-            resolve(next);
-          }
-        });
-      }).finally(() => watch.stop());
-
-      if (decision === "declined") {
+      if (outcome.decision === "declined") {
         return { output: [{ type: "text", text: "Declined by user" }], isError: true };
       }
       return { output: [{ type: "text", text: `Approved action on ${args.target}` }] };

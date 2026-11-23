@@ -176,9 +176,9 @@ describe("PiDurableAguiProjector", () => {
       .join("");
     expect(text).toBe("Hello, world!");
 
-    // Stable deterministic messageId derived from runId + turn + attempt.
+    // Stable deterministic messageId derived from Pi Durable GenerationTask ID (taskId === 10).
     const start = events.find((e) => e.type === EventType.TEXT_MESSAGE_START);
-    expect(start && "messageId" in start ? start.messageId : undefined).toBe("msg-run-1-t0-a1");
+    expect(start && "messageId" in start ? start.messageId : undefined).toBe("msg-task-10");
 
     // RUN_FINISHED carries aggregated AG-UI inclusive token usage.
     const finished = events.at(-1);
@@ -550,6 +550,6 @@ describe("PiDurableAguiProjector", () => {
     await assertValidAguiStream(events);
 
     const starts = events.filter((e) => e.type === EventType.TEXT_MESSAGE_START);
-    expect(starts.map((e) => e.messageId)).toEqual(["msg-r-retry-t0-a1", "msg-r-retry-t0-a2"]);
+    expect(starts.map((e) => e.messageId)).toEqual(["msg-task-1", "msg-task-1-a2"]);
   });
 });

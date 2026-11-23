@@ -1,11 +1,6 @@
+import { randomBytes } from "node:crypto";
+
 import type { Event } from "@ag-ui/core";
-import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
-import type { JsonValue } from "@earendil-works/chord/json";
-import {
-  defineDoc,
-  type Conversation,
-  type Harness,
-} from "@earendil-works/pi-durable";
 
 import { stripToSpec, type StripToSpecOptions } from "./spec.js";
 
@@ -19,58 +14,106 @@ export type StoredAguiEvent = {
 
 export type EventLogSubscriber = (record: StoredAguiEvent) => void;
 
+export type ParsedCursor =
+  | { readonly kind: "start" }
+  | { readonly kind: "seq"; readonly seq: number; readonly epoch?: string };
+
+export type EventReadResult =
+  | { readonly kind: "ok"; readonly records: StoredAguiEvent[] }
+  | {
+      readonly kind: "resync_required";
+      readonly reason: "epoch_mismatch" | "evicted";
+      readonly latestCursor: string | undefined;
+    };
+
 export interface AguiEventLog {
+  readonly epoch: string;
   append(threadId: string, runId: string, events: readonly Event[]): Promise<StoredAguiEvent[]>;
   readAfter(threadId: string, fromCursor?: string): Promise<StoredAguiEvent[]>;
+  readAfterChecked(threadId: string, fromCursor?: string): Promise<EventReadResult>;
   latestCursor(threadId: string): Promise<string | undefined>;
   subscribe(threadId: string, listener: EventLogSubscriber): () => void;
+  subscriberCount?(threadId?: string): number;
 }
 
-export function formatCursor(seq: number): string {
-  return String(seq);
+const EPOCH_CURSOR_RE = /^v1\.([A-Za-z0-9_-]+)\.(\d+)$/;
+const PLAIN_SEQ_RE = /^(\d+)$/;
+
+export function generateEpoch(): string {
+  return randomBytes(6).toString("base64url");
+}
+
+export function formatCursor(seq: number, epoch?: string): string {
+  return epoch !== undefined ? `v1.${epoch}.${seq}` : String(seq);
+}
+
+export function parseCursorDetails(cursor: string | undefined): ParsedCursor {
+  if (cursor === undefined || cursor.trim() === "") {
+    return { kind: "start" };
+  }
+  const trimmed = cursor.trim();
+  const epochMatch = EPOCH_CURSOR_RE.exec(trimmed);
+  if (epochMatch !== null) {
+    const seq = Number.parseInt(epochMatch[2]!, 10);
+    if (!Number.isSafeInteger(seq) || seq < 0) {
+      throw new Error(`AG-UI event cursor out of range: ${JSON.stringify(cursor)}`);
+    }
+    return { kind: "seq", epoch: epochMatch[1]!, seq };
+  }
+  const plainMatch = PLAIN_SEQ_RE.exec(trimmed);
+  if (plainMatch !== null) {
+    const seq = Number.parseInt(plainMatch[1]!, 10);
+    if (!Number.isSafeInteger(seq) || seq < 0) {
+      throw new Error(`AG-UI event cursor out of range: ${JSON.stringify(cursor)}`);
+    }
+    return seq === 0 ? { kind: "start" } : { kind: "seq", seq };
+  }
+  throw new Error(`Invalid AG-UI event cursor: ${JSON.stringify(cursor)}`);
 }
 
 export function parseCursor(cursor: string | undefined): number {
-  if (cursor === undefined || cursor.trim() === "") {
-    return 0;
-  }
-  const trimmed = cursor.trim();
-  if (!/^\d+$/.test(trimmed)) {
-    throw new Error(`Invalid AG-UI event cursor: ${JSON.stringify(cursor)}`);
-  }
-  const value = Number.parseInt(trimmed, 10);
-  if (!Number.isSafeInteger(value) || value < 0) {
-    throw new Error(`AG-UI event cursor out of range: ${JSON.stringify(cursor)}`);
-  }
-  return value;
+  const parsed = parseCursorDetails(cursor);
+  return parsed.kind === "start" ? 0 : parsed.seq;
 }
 
 export type MemoryEventLogOptions = {
-  /** Maximum events retained per thread before oldest entries are evicted. Default: Infinity. */
+  /** Maximum events retained per thread before oldest entries are evicted. Default: 4096. */
   readonly maxEventsPerThread?: number;
+  /** Optional explicit epoch identifier (useful in tests simulating restarts). */
+  readonly epoch?: string;
   readonly stripOptions?: StripToSpecOptions;
 };
 
 type ThreadBucket = {
   nextSeq: number;
+  evictedUpToSeq: number;
   records: StoredAguiEvent[];
   subscribers: Set<EventLogSubscriber>;
 };
 
+/**
+ * Bounded in-memory AG-UI event ring with epoch-stamped cursors (`v1.<epoch>.<seq>`).
+ * Keeps zero per-token writes out of Pi Durable's primary storage commit line:
+ * - Same-epoch reconnects within the retained ring get exact delta replay.
+ * - Cross-epoch reconnects (process restart) or evicted slow cursors return `resync_required`
+ *   so the controller reconciles cleanly from Pi Durable's authoritative `Conversation.context()`.
+ */
 export class MemoryEventLog implements AguiEventLog {
+  readonly epoch: string;
   private readonly threads = new Map<string, ThreadBucket>();
   private readonly maxEventsPerThread: number;
   private readonly stripOptions: StripToSpecOptions;
 
   constructor(options: MemoryEventLogOptions = {}) {
-    this.maxEventsPerThread = options.maxEventsPerThread ?? Number.POSITIVE_INFINITY;
+    this.epoch = options.epoch ?? generateEpoch();
+    this.maxEventsPerThread = options.maxEventsPerThread ?? 4096;
     this.stripOptions = options.stripOptions ?? {};
   }
 
   private bucket(threadId: string): ThreadBucket {
     let existing = this.threads.get(threadId);
     if (existing === undefined) {
-      existing = { nextSeq: 1, records: [], subscribers: new Set() };
+      existing = { nextSeq: 1, evictedUpToSeq: 0, records: [], subscribers: new Set() };
       this.threads.set(threadId, existing);
     }
     return existing;
@@ -95,7 +138,7 @@ export class MemoryEventLog implements AguiEventLog {
         threadId,
         runId,
         seq,
-        cursor: formatCursor(seq),
+        cursor: formatCursor(seq, this.epoch),
         event,
       };
       bucket.records.push(record);
@@ -103,10 +146,14 @@ export class MemoryEventLog implements AguiEventLog {
     }
 
     if (bucket.records.length > this.maxEventsPerThread) {
-      bucket.records.splice(0, bucket.records.length - this.maxEventsPerThread);
+      const overflow = bucket.records.length - this.maxEventsPerThread;
+      const dropped = bucket.records.splice(0, overflow);
+      const lastDropped = dropped.at(-1);
+      if (lastDropped !== undefined && lastDropped.seq > bucket.evictedUpToSeq) {
+        bucket.evictedUpToSeq = lastDropped.seq;
+      }
     }
 
-    // Deliver only after all events in this batch are durably stored in the bucket.
     for (const record of persisted) {
       for (const listener of [...bucket.subscribers]) {
         listener(record);
@@ -116,19 +163,45 @@ export class MemoryEventLog implements AguiEventLog {
     return persisted;
   }
 
-  async readAfter(threadId: string, fromCursor?: string): Promise<StoredAguiEvent[]> {
-    const afterSeq = parseCursor(fromCursor);
+  async readAfterChecked(threadId: string, fromCursor?: string): Promise<EventReadResult> {
+    const parsed = parseCursorDetails(fromCursor);
     const bucket = this.threads.get(threadId);
-    if (bucket === undefined) {
-      return [];
+    const latest = bucket?.records.at(-1)?.cursor;
+
+    if (parsed.kind === "start") {
+      if (bucket !== undefined && bucket.evictedUpToSeq > 0) {
+        return { kind: "resync_required", reason: "evicted", latestCursor: latest };
+      }
+      return { kind: "ok", records: bucket ? [...bucket.records] : [] };
     }
-    return bucket.records.filter((record) => record.seq > afterSeq);
+
+    if (parsed.epoch !== undefined && parsed.epoch !== this.epoch) {
+      return { kind: "resync_required", reason: "epoch_mismatch", latestCursor: latest };
+    }
+
+    if (bucket === undefined) {
+      return parsed.seq > 0
+        ? { kind: "resync_required", reason: "epoch_mismatch", latestCursor: undefined }
+        : { kind: "ok", records: [] };
+    }
+
+    if (parsed.seq < bucket.evictedUpToSeq) {
+      return { kind: "resync_required", reason: "evicted", latestCursor: latest };
+    }
+
+    return {
+      kind: "ok",
+      records: bucket.records.filter((record) => record.seq > parsed.seq),
+    };
+  }
+
+  async readAfter(threadId: string, fromCursor?: string): Promise<StoredAguiEvent[]> {
+    const res = await this.readAfterChecked(threadId, fromCursor);
+    return res.kind === "ok" ? res.records : [];
   }
 
   async latestCursor(threadId: string): Promise<string | undefined> {
-    const bucket = this.threads.get(threadId);
-    const last = bucket?.records.at(-1);
-    return last?.cursor;
+    return this.threads.get(threadId)?.records.at(-1)?.cursor;
   }
 
   subscribe(threadId: string, listener: EventLogSubscriber): () => void {
@@ -138,174 +211,52 @@ export class MemoryEventLog implements AguiEventLog {
       bucket.subscribers.delete(listener);
     };
   }
-}
 
-type PersistedDocEvent = {
-  readonly runId: string;
-  readonly seq: number;
-  readonly event: JsonValue;
-};
-
-type EventLogDocState = {
-  nextSeq: number;
-  events: PersistedDocEvent[];
-};
-
-export const AguiEventLogDoc = defineDoc<EventLogDocState>({
-  kind: "pi-durable-agui.eventLog",
-  version: 1,
-  scope: "conversation",
-  history: "latest",
-  fork: "initial",
-  initial: () => ({ nextSeq: 1, events: [] }),
-  checkpointWhen: (_value, _ops, info) => info.deltasSinceBase >= 32,
-});
-
-export type DurableConversationHandle = {
-  readonly harness: Harness;
-  readonly conversation: Conversation;
-};
-
-export type DurableDocEventLogOptions = {
-  readonly resolveConversation: (threadId: string) => Promise<DurableConversationHandle>;
-  readonly maxEventsPerThread?: number;
-  readonly stripOptions?: StripToSpecOptions;
-  readonly context?: Context;
-};
-
-/**
- * Persists AG-UI events inside a Pi Durable conversation document (`pi-durable-agui.eventLog`)
- * before notifying subscribers, so cursors and replay survive process restarts using Pi Durable's
- * own storage without adding a second database.
- */
-export class DurableDocEventLog implements AguiEventLog {
-  private readonly resolveConversation: (threadId: string) => Promise<DurableConversationHandle>;
-  private readonly maxEventsPerThread: number;
-  private readonly stripOptions: StripToSpecOptions;
-  private readonly context: Context;
-  private readonly subscribers = new Map<string, Set<EventLogSubscriber>>();
-
-  constructor(options: DurableDocEventLogOptions) {
-    this.resolveConversation = options.resolveConversation;
-    this.maxEventsPerThread = options.maxEventsPerThread ?? 5_000;
-    this.stripOptions = options.stripOptions ?? {};
-    this.context = options.context ?? BACKGROUND_CONTEXT;
-  }
-
-  async append(
-    threadId: string,
-    runId: string,
-    events: readonly Event[],
-  ): Promise<StoredAguiEvent[]> {
-    if (events.length === 0) {
-      return [];
+  subscriberCount(threadId?: string): number {
+    if (threadId !== undefined) {
+      return this.threads.get(threadId)?.subscribers.size ?? 0;
     }
-    const { conversation } = await this.resolveConversation(threadId);
-    const sanitized = events.map((event) => stripToSpec(event, this.stripOptions));
-
-    const persisted = await conversation.commit(async (tx) => {
-      const doc = await tx.doc(AguiEventLogDoc, conversation.id);
-      const batch: StoredAguiEvent[] = [];
-      for (const event of sanitized) {
-        const seq = doc.nextSeq;
-        doc.nextSeq += 1;
-        doc.events.push({
-          runId,
-          seq,
-          event: JSON.parse(JSON.stringify(event)) as JsonValue,
-        });
-        batch.push({
-          threadId,
-          runId,
-          seq,
-          cursor: formatCursor(seq),
-          event,
-        });
-      }
-      if (doc.events.length > this.maxEventsPerThread) {
-        doc.events.splice(0, doc.events.length - this.maxEventsPerThread);
-      }
-      return batch;
-    }, this.context);
-
-    const listeners = this.subscribers.get(threadId);
-    if (listeners !== undefined) {
-      for (const record of persisted) {
-        for (const listener of [...listeners]) {
-          listener(record);
-        }
-      }
+    let total = 0;
+    for (const bucket of this.threads.values()) {
+      total += bucket.subscribers.size;
     }
-
-    return persisted;
-  }
-
-  async readAfter(threadId: string, fromCursor?: string): Promise<StoredAguiEvent[]> {
-    const afterSeq = parseCursor(fromCursor);
-    const { harness, conversation } = await this.resolveConversation(threadId);
-    const snapshot = await harness.snapshot(AguiEventLogDoc, conversation.id, this.context);
-    if (snapshot === undefined) {
-      return [];
-    }
-    const records: StoredAguiEvent[] = [];
-    for (const item of snapshot.events) {
-      if (item.seq <= afterSeq) {
-        continue;
-      }
-      records.push({
-        threadId,
-        runId: item.runId,
-        seq: item.seq,
-        cursor: formatCursor(item.seq),
-        event: item.event as unknown as Event,
-      });
-    }
-    return records;
-  }
-
-  async latestCursor(threadId: string): Promise<string | undefined> {
-    const { harness, conversation } = await this.resolveConversation(threadId);
-    const snapshot = await harness.snapshot(AguiEventLogDoc, conversation.id, this.context);
-    const last = snapshot?.events.at(-1);
-    return last !== undefined ? formatCursor(last.seq) : undefined;
-  }
-
-  subscribe(threadId: string, listener: EventLogSubscriber): () => void {
-    let set = this.subscribers.get(threadId);
-    if (set === undefined) {
-      set = new Set();
-      this.subscribers.set(threadId, set);
-    }
-    set.add(listener);
-    return () => {
-      set.delete(listener);
-      if (set.size === 0) {
-        this.subscribers.delete(threadId);
-      }
-    };
+    return total;
   }
 }
 
 export type FollowEventLogOptions = {
   readonly fromCursor?: string;
   readonly signal?: AbortSignal;
+  /** Maximum live events buffered per slow consumer before triggering resync/overflow. Default: 512. */
+  readonly maxBufferedEvents?: number;
   /** Stop yielding once a record matching this predicate is emitted (inclusive). */
   readonly stopAfter?: (record: StoredAguiEvent) => boolean;
   /** Optional predicate to filter records (e.g. single runId). */
   readonly filter?: (record: StoredAguiEvent) => boolean;
+  /**
+   * Produces a resync event batch (e.g. `MESSAGES_SNAPSHOT`) when the cursor is from a prior
+   * epoch, was evicted from the ring, or a slow consumer overflowed its per-connection queue.
+   */
+  readonly onResync?: (
+    reason: "epoch_mismatch" | "evicted" | "backpressure_overflow",
+  ) => Promise<readonly Event[]> | readonly Event[];
 };
 
 /**
- * Race-free replay + live follow over an `AguiEventLog`.
- * Subscribes before reading persisted history and deduplicates by sequence number so reconnects
- * never miss or duplicate events.
+ * Race-free, bounded-memory replay + live follow over an `AguiEventLog`.
+ * Subscribes before reading history, deduplicates by sequence number, and caps per-consumer
+ * memory at `maxBufferedEvents` (switching to `onResync` snapshot reconciliation on overflow).
  */
 export async function* followEventLog(
   log: AguiEventLog,
   threadId: string,
   options: FollowEventLogOptions = {},
 ): AsyncIterable<StoredAguiEvent> {
+  const maxBuffered = options.maxBufferedEvents ?? 512;
   const buffered: StoredAguiEvent[] = [];
+  let overflowed = false;
+  let overflowSeq = 0;
+  let overflowTerminal: StoredAguiEvent | undefined;
   let wake: (() => void) | undefined;
   let closed = false;
 
@@ -315,6 +266,21 @@ export async function* followEventLog(
   };
 
   const unsubscribe = log.subscribe(threadId, (record) => {
+    if (overflowed || buffered.length >= maxBuffered) {
+      overflowed = true;
+      overflowSeq = record.seq;
+      for (const dropped of buffered) {
+        if (options.stopAfter?.(dropped) === true) {
+          overflowTerminal = dropped;
+        }
+      }
+      if (options.stopAfter?.(record) === true) {
+        overflowTerminal = record;
+      }
+      buffered.length = 0;
+      notify();
+      return;
+    }
     buffered.push(record);
     notify();
   });
@@ -332,33 +298,88 @@ export async function* followEventLog(
   }
 
   try {
-    let lastSeq = parseCursor(options.fromCursor);
-    const historical = await log.readAfter(threadId, options.fromCursor);
+    let lastSeq = 0;
+    const read = await log.readAfterChecked(threadId, options.fromCursor);
 
-    for (const record of historical) {
-      if (record.seq <= lastSeq) {
-        continue;
+    if (read.kind === "resync_required") {
+      if (options.onResync !== undefined) {
+        const resyncEvents = await options.onResync(read.reason);
+        const latest = read.latestCursor ?? (await log.latestCursor(threadId));
+        lastSeq = parseCursor(latest);
+        for (const event of resyncEvents) {
+          const synthetic: StoredAguiEvent = {
+            threadId,
+            runId: "resync",
+            seq: lastSeq,
+            cursor: latest ?? formatCursor(0, log.epoch),
+            event,
+          };
+          yield synthetic;
+          if (options.stopAfter?.(synthetic) === true || closed) {
+            return;
+          }
+        }
+      } else {
+        lastSeq = parseCursor(read.latestCursor);
       }
-      lastSeq = record.seq;
-      if (options.filter !== undefined && !options.filter(record)) {
-        continue;
-      }
-      yield record;
-      if (options.stopAfter?.(record) === true) {
-        return;
-      }
-      if (closed) {
-        return;
+    } else {
+      lastSeq = parseCursor(options.fromCursor);
+      for (const record of read.records) {
+        if (record.seq <= lastSeq) {
+          continue;
+        }
+        lastSeq = record.seq;
+        if (options.filter !== undefined && !options.filter(record)) {
+          continue;
+        }
+        yield record;
+        if (options.stopAfter?.(record) === true || closed) {
+          return;
+        }
       }
     }
 
     while (!closed) {
-      if (buffered.length === 0) {
+      if (buffered.length === 0 && !overflowed) {
         await new Promise<void>((resolve) => {
           wake = resolve;
         });
       }
-      while (buffered.length > 0) {
+      if (closed) {
+        return;
+      }
+      if (overflowed) {
+        overflowed = false;
+        const terminal = overflowTerminal;
+        overflowTerminal = undefined;
+        const latest = await log.latestCursor(threadId);
+        lastSeq = Math.max(lastSeq, overflowSeq, parseCursor(latest));
+        if (options.onResync !== undefined) {
+          const resyncEvents = await options.onResync("backpressure_overflow");
+          for (const event of resyncEvents) {
+            const synthetic: StoredAguiEvent = {
+              threadId,
+              runId: "resync",
+              seq: lastSeq,
+              cursor: latest ?? formatCursor(lastSeq, log.epoch),
+              event,
+            };
+            yield synthetic;
+            if (options.stopAfter?.(synthetic) === true || closed) {
+              return;
+            }
+          }
+        }
+        if (terminal !== undefined) {
+          if (options.filter === undefined || options.filter(terminal)) {
+            yield terminal;
+          }
+          return;
+        }
+        continue;
+      }
+
+      while (buffered.length > 0 && !closed) {
         const record = buffered.shift()!;
         if (record.seq <= lastSeq) {
           continue;
@@ -368,10 +389,7 @@ export async function* followEventLog(
           continue;
         }
         yield record;
-        if (options.stopAfter?.(record) === true) {
-          return;
-        }
-        if (closed) {
+        if (options.stopAfter?.(record) === true || closed) {
           return;
         }
       }

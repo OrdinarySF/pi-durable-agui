@@ -9,7 +9,7 @@ import { from, lastValueFrom, toArray } from "rxjs";
 import { describe, expect, it, vi } from "vitest";
 
 import { PiDurableAguiController } from "../controller.js";
-import type { StoredAguiEvent } from "../eventLog.js";
+import { parseCursor, type StoredAguiEvent } from "../eventLog.js";
 import { createAguiFetchHandler } from "../http.js";
 import { parseSseFrames } from "../sse.js";
 import { ContinueSignal, createTestDurableRuntime } from "./testHarness.js";
@@ -156,7 +156,7 @@ describe("PiDurableAguiController (real @earendil-works/pi-durable Harness)", ()
       const replayFrames = parseSseFrames(replayBody);
 
       expect(replayFrames.length).toBeGreaterThan(0);
-      expect(replayFrames.every((f) => Number(f.id) > Number(lastCursor))).toBe(true);
+      expect(replayFrames.every((f) => parseCursor(f.id) > parseCursor(lastCursor))).toBe(true);
 
       const combinedEvents = [...firstBatchEvents, ...replayFrames.map((f) => f.event)];
       await assertSpecValid(combinedEvents);
@@ -475,9 +475,10 @@ describe("PiDurableAguiController (real @earendil-works/pi-durable Harness)", ()
 
         const p2Records = await resumedPromise;
 
-        // Cursor strictly advances with zero duplicates or gaps
+        // Cross-epoch restart triggers authoritative MESSAGES_SNAPSHOT resync, then streams live tail
         expect(p2Records.length).toBeGreaterThan(0);
-        expect(p2Records[0]!.seq).toBe(Number(cursorBeforeCrash) + 1);
+        expect(p2Records[0]!.event.type).toBe(EventType.MESSAGES_SNAPSHOT);
+        expect(p2Records.at(-1)?.event.type).toBe(EventType.RUN_FINISHED);
 
         const combined = [...p1Records, ...p2Records].map((r) => r.event);
         await assertSpecValid(combined);

@@ -2,9 +2,9 @@
 
 ## 0.1.0
 
-- Initial release of `pi-durable-agui`.
-- Core `PiDurableAguiProjector` and `projectPiDurable` with stable IDs, text, reasoning, streamed/committed tool calls, tool results, subagent attribution, compaction/reset snapshot projection, and unique terminal semantics.
-- Strict AG-UI 1.0 `stripToSpec` sanitizer compatible with `@ag-ui/client` `enforceEvents` and `verifyEvents`.
-- Durable-specific event projection for `pi.live` (tools, nested tools, retries, deferred polling, compactions), `pi.inbox`, `pi.usage`, and `TaskGraph` (sleep/signals/background tasks).
-- Persist-before-emit `MemoryEventLog` and `DurableDocEventLog` with cursor replay (`Last-Event-ID` / `?from=`) and SSE framing.
-- `PiDurableAguiController` and framework-agnostic `createAguiFetchHandler` supporting `POST /run`, `POST /control`, `GET /events`, `GET /snapshot`, `GET /capabilities`, detached runs, `requestId` idempotency, AG-UI interrupt/resume approvals, and process-restart recovery.
+- Initial implementation of `pi-durable-agui` targeting `@earendil-works/pi-durable@1.6.0` and AG-UI `1.0`.
+- `PiDurableAguiProjector` and `projectPiDurable` with live ↔ snapshot ID conservation (`msg-task-<taskId>`, `msg-tool-<toolCallId>`, `agui.user`), authoritative `ContextView` projection (`head`, `ContextEdit`s, excluded stop reasons), RFC 6902 activity diffs, subagent attribution, and strict `stripToSpec` sanitization.
+- Zero-write-amplification bounded `MemoryEventLog` with epoch-stamped cursors (`v1.<epoch>.<seq>`), automatic cross-epoch / eviction snapshot resync, and pull-based Web Streams SSE backpressure.
+- Coalescing-safe `PiDurableAguiController` built on `Harness.observeConversation`, `ConversationTranscript` gap-filling, and causal `Submission.wait()` run boundaries.
+- Native suspendable HITL approvals via `ToolPark` + `ApprovalSignal` (`requestToolApproval`) with atomic `tx.doc` + `tx.signal` resolution and zero `TaskRecord.restarts` across restarts.
+- Framework-agnostic Web Fetch handler (`POST /run`, `POST /control`, `GET /events`, `GET /snapshot`, `GET /capabilities`).

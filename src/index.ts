@@ -1,5 +1,6 @@
 export {
   APPROVAL_INTERRUPT_PREFIX,
+  ApprovalSignal,
   ApprovalsDoc,
   approvalCallIdFromInterruptId,
   approvalInterruptIdForCall,
@@ -8,11 +9,15 @@ export {
   isResumeApproved,
   pendingApprovalInterrupts,
   readHeldApprovals,
+  requestToolApproval,
   toApprovalInterrupt,
   type ApprovalCheckResult,
   type ApprovalDecision,
+  type ApprovalSignalPayload,
   type HeldApprovalCall,
   type HeldApprovalCalls,
+  type RequestToolApprovalOptions,
+  type ToolApprovalOutcome,
 } from "./approvals.js";
 
 export {
@@ -21,11 +26,13 @@ export {
   RunMetaDoc,
   aguiContentToPiUserInput,
   extractLastUserInput,
+  extractLastUserMessage,
   parseControlRequest,
   parseRunAgentInput,
   type BeforeSubmitContext,
   type ControlRequest,
   type ControlResult,
+  type DurableConversationHandle,
   type ParsedRunInput,
   type PiDurableAguiControllerOptions,
   type ThreadSnapshot,
@@ -43,18 +50,18 @@ export {
 } from "./durableEvents.js";
 
 export {
-  AguiEventLogDoc,
-  DurableDocEventLog,
   MemoryEventLog,
   followEventLog,
   formatCursor,
+  generateEpoch,
   parseCursor,
+  parseCursorDetails,
   type AguiEventLog,
-  type DurableConversationHandle,
-  type DurableDocEventLogOptions,
   type EventLogSubscriber,
+  type EventReadResult,
   type FollowEventLogOptions,
   type MemoryEventLogOptions,
+  type ParsedCursor,
   type StoredAguiEvent,
 } from "./eventLog.js";
 
@@ -71,10 +78,14 @@ export {
 } from "./projector.js";
 
 export {
+  AGUI_USER_ENTRY_KIND,
+  assistantTaskMessageId,
+  canonicalMessageIdForEntry,
   entryMessageId,
   modelMessagesOf,
   piContentToAgui,
   piUsageToAguiTokenUsage,
+  projectContextViewToAguiMessages,
   projectEntriesToAguiMessages,
   projectMessagesSnapshot,
   reasoningMessageId,

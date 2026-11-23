@@ -11,13 +11,19 @@ import {
 import { BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import type { ImageContent, TextContent } from "@earendil-works/pi-ai";
 import {
+  ConversationTranscript,
   defineDoc,
   type Conversation,
   type ConversationView,
+  type ConversationWindow,
+  type EntryId,
   type EntryRecord,
+  type Harness,
   type InboxState,
   type LiveState,
+  type SettledSubmissionRecord,
   type SignalToken,
+  type SubmissionId,
   type TaskId,
   type UsageState,
   type UserInput,
@@ -39,21 +45,36 @@ import {
   type DurableEventOptions,
 } from "./durableEvents.js";
 import {
-  DurableDocEventLog,
+  MemoryEventLog,
   followEventLog,
   type AguiEventLog,
-  type DurableConversationHandle,
   type StoredAguiEvent,
 } from "./eventLog.js";
 import { PiDurableAguiProjector, type ProjectorOptions } from "./projector.js";
-import { projectEntriesToAguiMessages } from "./snapshot.js";
+import {
+  AGUI_USER_ENTRY_KIND,
+  projectContextViewToAguiMessages,
+  projectMessagesSnapshot,
+} from "./snapshot.js";
 import type { StripToSpecOptions } from "./spec.js";
+
+export type DurableConversationHandle = {
+  readonly harness: Harness;
+  readonly conversation: Conversation;
+};
+
+type StoredRequestMeta = {
+  readonly runId: string;
+  readonly submissionId: number | null;
+  readonly afterEntryId: number;
+};
 
 type ActiveRunRecord = {
   runId: string | null;
   requestId: string | null;
+  submissionId: number | null;
   afterEntryId: number;
-  requests: Record<string, { runId: string; afterEntryId: number }>;
+  requests: Record<string, StoredRequestMeta>;
 };
 
 export const RunMetaDoc = defineDoc<ActiveRunRecord>({
@@ -65,6 +86,7 @@ export const RunMetaDoc = defineDoc<ActiveRunRecord>({
   initial: () => ({
     runId: null,
     requestId: null,
+    submissionId: null,
     afterEntryId: 0,
     requests: {},
   }),
@@ -86,9 +108,7 @@ const runAgentInputSchema = z.object({
   state: z.unknown().optional(),
   messages: z.array(z.looseObject({ id: z.string(), role: z.string() })).default([]),
   tools: z.array(z.looseObject({ name: z.string(), description: z.string() })).default([]),
-  context: z
-    .array(z.object({ description: z.string(), value: z.string() }))
-    .default([]),
+  context: z.array(z.object({ description: z.string(), value: z.string() })).default([]),
   forwardedProps: z.unknown().optional(),
   resume: z.array(resumeEntrySchema).optional(),
 });
@@ -99,6 +119,7 @@ const controlActionSchema = z.discriminatedUnion("action", [
     threadId: z.string().min(1),
     runId: z.string().min(1).optional(),
     requestId: z.string().min(1).optional(),
+    messageId: z.string().min(1).optional(),
     content: z.union([z.string(), z.array(z.looseObject({ type: z.string() }))]),
     whenBusy: z.enum(["steer", "followUp", "reject"]).optional(),
   }),
@@ -106,6 +127,7 @@ const controlActionSchema = z.discriminatedUnion("action", [
     action: z.literal("steer"),
     threadId: z.string().min(1),
     requestId: z.string().min(1).optional(),
+    messageId: z.string().min(1).optional(),
     content: z.union([z.string(), z.array(z.looseObject({ type: z.string() }))]),
     whenIdle: z.literal("reject").optional(),
   }),
@@ -113,6 +135,7 @@ const controlActionSchema = z.discriminatedUnion("action", [
     action: z.literal("followUp"),
     threadId: z.string().min(1),
     requestId: z.string().min(1).optional(),
+    messageId: z.string().min(1).optional(),
     content: z.union([z.string(), z.array(z.looseObject({ type: z.string() }))]),
   }),
   z.object({
@@ -142,12 +165,11 @@ export type ParsedRunInput = {
   readonly input: RunAgentInput;
   readonly requestId: string;
   readonly lastUserInput: UserInput | undefined;
+  readonly lastUserMessageId: string | undefined;
   readonly resume: ResumeEntry[];
 };
 
-export function aguiContentToPiUserInput(
-  content: string | readonly ContentPart[],
-): UserInput {
+export function aguiContentToPiUserInput(content: string | readonly ContentPart[]): UserInput {
   if (typeof content === "string") {
     return content;
   }
@@ -172,15 +194,24 @@ export function aguiContentToPiUserInput(
   return blocks;
 }
 
-export function extractLastUserInput(messages: readonly AguiMessage[]): UserInput | undefined {
+export function extractLastUserMessage(
+  messages: readonly AguiMessage[],
+): { readonly id: string; readonly content: UserInput } | undefined {
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i];
     if (message?.role !== "user") {
       continue;
     }
-    return aguiContentToPiUserInput(message.content);
+    return {
+      id: message.id,
+      content: aguiContentToPiUserInput(message.content),
+    };
   }
   return undefined;
+}
+
+export function extractLastUserInput(messages: readonly AguiMessage[]): UserInput | undefined {
+  return extractLastUserMessage(messages)?.content;
 }
 
 /**
@@ -209,11 +240,13 @@ export function parseRunAgentInput(
       : undefined;
   const requestId = options.requestId ?? forwardedRequestId ?? data.runId;
   const input = data as unknown as RunAgentInput;
+  const lastUser = extractLastUserMessage(input.messages);
 
   return {
     input,
     requestId,
-    lastUserInput: extractLastUserInput(input.messages),
+    lastUserInput: lastUser?.content,
+    lastUserMessageId: lastUser?.id,
     resume: (data.resume ?? []) as ResumeEntry[],
   };
 }
@@ -243,6 +276,7 @@ export type ThreadSnapshot = {
   readonly activeRun: {
     readonly runId: string;
     readonly requestId: string | null;
+    readonly submissionId: number | null;
     readonly running: boolean;
   } | null;
   readonly pendingInterrupts: Interrupt[];
@@ -274,8 +308,9 @@ export type PiDurableAguiControllerOptions = {
   /** Resolves the Pi Durable `Harness` and `Conversation` for an AG-UI `threadId`. */
   readonly resolveThread: (threadId: string) => Promise<DurableConversationHandle>;
   /**
-   * Event log for persist-before-emit and cursor replay.
-   * Defaults to `DurableDocEventLog` (persisted inside Pi Durable's own storage).
+   * Event log for same-epoch cursor replay. Defaults to bounded `MemoryEventLog` so ephemeral
+   * token streaming incurs ZERO `Storage.commit` write amplification on Pi Durable storage;
+   * cross-epoch/restart reconnects reconcile cleanly via authoritative `Conversation.context()`.
    */
   readonly eventLog?: AguiEventLog;
   /** Watch task graph updates and project durable task/sleep/signal states. Default: true. */
@@ -286,7 +321,7 @@ export type PiDurableAguiControllerOptions = {
   readonly signals?: Readonly<Record<string, SignalToken<unknown>>>;
   /**
    * Optional host gate for `RunAgentInput.tools`, `context`, or `forwardedProps`.
-   * Only invoked when explicitly supplied; by default client tools/context/forwardedProps are ignored.
+   * By default client tools/context/forwardedProps are ignored.
    */
   readonly onBeforeSubmit?: (ctx: BeforeSubmitContext) => Promise<void> | void;
   /** Optional capabilities overrides merged into `getCapabilities()`. */
@@ -298,42 +333,41 @@ export type PiDurableAguiControllerOptions = {
   >;
   readonly durableEvents?: boolean | DurableEventOptions;
   readonly stripOptions?: StripToSpecOptions;
+  /** Window passed to `Harness.observeConversation()`. Defaults to `{ min: 50, max: 100 }`. */
+  readonly conversationWindow?: ConversationWindow;
+  /** Maximum live events buffered per slow SSE subscriber before snapshot resync. Default: 512. */
+  readonly maxSubscriberBuffer?: number;
   readonly context?: Context;
 };
 
 const PAGE_SIZE = 500;
 
-async function entriesAfter(
+async function entriesInRange(
   conversation: Conversation,
   afterEntryId: number,
+  maxEntryId: number | undefined,
   context: Context,
 ): Promise<EntryRecord[]> {
   const entries: EntryRecord[] = [];
   let cursor: Parameters<Conversation["entries"]>[2];
   do {
-    const page = await conversation.entries({}, PAGE_SIZE, cursor, context);
-    for (const entry of page.items) {
-      if (entry.id <= afterEntryId) {
-        return entries.reverse();
-      }
-      entries.push(entry);
-    }
+    const page = await conversation.entries(
+      {
+        ...(afterEntryId > 0 ? { minEntryId: (afterEntryId + 1) as EntryId } : {}),
+        ...(maxEntryId !== undefined ? { maxEntryId: maxEntryId as EntryId } : {}),
+        order: "ascending",
+      },
+      PAGE_SIZE,
+      cursor,
+      context,
+    );
+    entries.push(...page.items);
     cursor = page.next;
   } while (cursor !== undefined);
-  return entries.reverse();
+  return entries;
 }
 
-async function allEntries(
-  conversation: Conversation,
-  context: Context,
-): Promise<EntryRecord[]> {
-  return entriesAfter(conversation, 0, context);
-}
-
-async function newestEntryId(
-  conversation: Conversation,
-  context: Context,
-): Promise<number> {
+async function newestEntryId(conversation: Conversation, context: Context): Promise<number> {
   const page = await conversation.entries({}, 1, undefined, context);
   return page.items[0]?.id ?? 0;
 }
@@ -364,12 +398,14 @@ function isTerminalEvent(event: Event): boolean {
 type ActiveWatcher = {
   readonly runId: string;
   readonly done: Promise<void>;
+  bindSubmission: (submissionId: SubmissionId) => void;
   stop: () => Promise<void>;
 };
 
 /**
- * Coordinates Pi Durable conversations, durable projection, persist-before-emit event logging,
- * cursor replay, detached background runs, and AG-UI control/interrupt operations.
+ * Coordinates Pi Durable conversations, coalescing-safe synchronous `observeConversation`
+ * projection, `ConversationTranscript` gap-filling, causal `Submission.wait()` run boundaries,
+ * zero-write-amplification bounded event ring replay, and native `ToolPark` HITL approvals.
  */
 export class PiDurableAguiController {
   private readonly resolveThread: (threadId: string) => Promise<DurableConversationHandle>;
@@ -383,6 +419,8 @@ export class PiDurableAguiController {
     ProjectorOptions,
     "threadId" | "runId" | "parentRunId" | "autoFinishOnIdle"
   >;
+  private readonly conversationWindow: ConversationWindow | undefined;
+  private readonly maxSubscriberBuffer: number;
   private readonly context: Context;
   private readonly watchers = new Map<string, ActiveWatcher>();
 
@@ -391,10 +429,8 @@ export class PiDurableAguiController {
     this.context = options.context ?? BACKGROUND_CONTEXT;
     this.log =
       options.eventLog ??
-      new DurableDocEventLog({
-        resolveConversation: options.resolveThread,
+      new MemoryEventLog({
         ...(options.stripOptions !== undefined ? { stripOptions: options.stripOptions } : {}),
-        context: this.context,
       });
     this.watchTaskGraph = options.watchTaskGraph ?? true;
     this.enableApprovals = options.enableApprovals ?? true;
@@ -406,10 +442,16 @@ export class PiDurableAguiController {
       ...(options.durableEvents !== undefined ? { durableEvents: options.durableEvents } : {}),
       ...(options.stripOptions !== undefined ? { stripOptions: options.stripOptions } : {}),
     };
+    this.conversationWindow = options.conversationWindow;
+    this.maxSubscriberBuffer = options.maxSubscriberBuffer ?? 512;
   }
 
   get eventLog(): AguiEventLog {
     return this.log;
+  }
+
+  activeWatcherCount(): number {
+    return this.watchers.size;
   }
 
   private async readRunMeta(handle: DurableConversationHandle): Promise<ActiveRunRecord> {
@@ -422,6 +464,7 @@ export class PiDurableAguiController {
       snapshot ?? {
         runId: null,
         requestId: null,
+        submissionId: null,
         afterEntryId: 0,
         requests: {},
       }
@@ -430,24 +473,34 @@ export class PiDurableAguiController {
 
   private async saveRunMeta(
     handle: DurableConversationHandle,
-    update: { readonly runId: string; readonly requestId: string; readonly afterEntryId: number },
+    update: {
+      readonly runId: string;
+      readonly requestId: string;
+      readonly submissionId: number | null;
+      readonly afterEntryId: number;
+    },
   ): Promise<void> {
     await handle.conversation.commit(async (tx) => {
       const doc = await tx.doc(RunMetaDoc, handle.conversation.id);
       doc.runId = update.runId;
       doc.requestId = update.requestId;
+      doc.submissionId = update.submissionId;
       doc.afterEntryId = update.afterEntryId;
       doc.requests[update.requestId] = {
         runId: update.runId,
+        submissionId: update.submissionId,
         afterEntryId: update.afterEntryId,
       };
     }, this.context);
   }
 
   /**
-   * Starts a detached background watcher for one AG-UI run over a Pi Durable conversation.
-   * Every projected event is persisted to `this.eventLog` before any subscriber sees it.
-   * Client HTTP/SSE disconnects do NOT stop this watcher or abort the durable run.
+   * Starts a detached, coalescing-safe background observer for one AG-UI run over a Pi Durable
+   * conversation:
+   * - Uses `Harness.observeConversation` (Session-line synchronous revisions, no watch folding)
+   * - Uses `ConversationTranscript` to detect & fill any `ConversationWindow` eviction gaps
+   * - Uses `Submission.wait()` to establish the exact causal terminal boundary (`answer` EntryId)
+   *   so 0ms runs never hang, `followUp` runs never bleed in, and `afterRun` hooks never stall it.
    */
   private async startDetachedWatcher(params: {
     readonly threadId: string;
@@ -455,6 +508,7 @@ export class PiDurableAguiController {
     readonly parentRunId?: string;
     readonly handle: DurableConversationHandle;
     readonly afterEntryId: number;
+    readonly submissionId?: SubmissionId;
     readonly emitRunStarted: boolean;
     readonly emitInitialSnapshot: boolean;
     readonly replayUnseenAfterEntryId: boolean;
@@ -463,6 +517,9 @@ export class PiDurableAguiController {
 
     const existing = this.watchers.get(threadId);
     if (existing !== undefined && existing.runId === runId) {
+      if (params.submissionId !== undefined) {
+        existing.bindSubmission(params.submissionId);
+      }
       return existing;
     }
     if (existing !== undefined) {
@@ -478,12 +535,6 @@ export class PiDurableAguiController {
       autoFinishOnIdle: false,
     });
 
-    if (this.enableApprovals) {
-      await handle.conversation.commit(async (tx) => {
-        await tx.doc(ApprovalsDoc, handle.conversation.id);
-      }, this.context);
-    }
-
     const knownApprovalIds = new Set(
       Object.keys(
         this.enableApprovals
@@ -493,26 +544,21 @@ export class PiDurableAguiController {
     );
     const startedToolCallIds = new Set<string>();
     let currentApprovals: HeldApprovalCalls = {};
+    let currentTaskGraph: Record<string, { readonly state: { readonly status: string } }> = {};
 
-    const watch = await handle.conversation.watch(this.context, { min: 100, max: 200 });
-    let observedRun = liveStateOf(watch.value).run !== undefined;
-    let lastSeenEntryId = params.afterEntryId;
-
-    const initialEntries = await allEntries(handle.conversation, this.context);
-    const initialEvents = projector.prime(watch.value, {
-      upToEntryId: params.afterEntryId,
-      fullEntries: initialEntries,
-      emitMessagesSnapshot: params.emitInitialSnapshot,
-    });
-    if (initialEvents.length > 0) {
-      await this.log.append(threadId, runId, initialEvents);
-    }
+    const transcript = new ConversationTranscript((query, limit, ctx) =>
+      handle.conversation.entries(query, limit, undefined, ctx),
+    );
 
     let stopped = false;
     let resolveDone: (() => void) | undefined;
     const done = new Promise<void>((resolve) => {
       resolveDone = resolve;
     });
+
+    let boundSubmissionId: SubmissionId | undefined;
+    let settledCeilingEntryId: number | undefined;
+    let lastSeenEntryId = params.afterEntryId;
 
     let chain: Promise<void> = Promise.resolve();
     const enqueue = (task: () => Promise<void>): void => {
@@ -540,12 +586,17 @@ export class PiDurableAguiController {
       if (!this.enableApprovals || projector.isTerminated) {
         return false;
       }
-      const waiting = Object.entries(currentApprovals).some(
-        ([callId, call]) =>
-          call.decision === null &&
-          !knownApprovalIds.has(callId) &&
-          startedToolCallIds.has(callId),
-      );
+      const waiting = Object.entries(currentApprovals).some(([callId, call]) => {
+        if (call.decision !== null || knownApprovalIds.has(callId) || !startedToolCallIds.has(callId)) {
+          return false;
+        }
+        // Wait until a ToolPark-backed approval has durably committed `sleeping`, so an immediate
+        // process shutdown after RUN_FINISHED(interrupt) never interrupts an in-flight invocation.
+        if (call.taskId !== undefined && this.watchTaskGraph) {
+          return currentTaskGraph[String(call.taskId)]?.state.status === "sleeping";
+        }
+        return true;
+      });
       if (!waiting) {
         return false;
       }
@@ -558,38 +609,88 @@ export class PiDurableAguiController {
       return true;
     };
 
+    const isForeignRunView = (live: LiveState): boolean => {
+      if (boundSubmissionId === undefined || live.run === undefined) {
+        return false;
+      }
+      if (live.run.inputs.length === 0) {
+        return false;
+      }
+      return !live.run.inputs.includes(boundSubmissionId);
+    };
+
+    const mergeAndExtractEntries = async (
+      view: ConversationView,
+      ceilingEntryId: number | undefined,
+    ): Promise<EntryRecord[]> => {
+      let tv = transcript.merge(view);
+      while (true) {
+        const gap = tv.items.find((item) => item.kind === "gap");
+        if (gap === undefined || gap.kind !== "gap") {
+          break;
+        }
+        tv = await transcript.fillGap(gap, this.context);
+      }
+      const entries: EntryRecord[] = [];
+      for (const item of tv.items) {
+        if (item.kind !== "entry") {
+          continue;
+        }
+        if (item.entry.id <= lastSeenEntryId) {
+          continue;
+        }
+        if (ceilingEntryId !== undefined && item.entry.id > ceilingEntryId) {
+          continue;
+        }
+        entries.push(item.entry);
+      }
+      return entries;
+    };
+
     const processView = async (view: ConversationView): Promise<void> => {
       if (stopped || projector.isTerminated) {
         return;
       }
-      let effectiveView = view;
-      const firstInWindow = view.entries[0]?.id;
-      if (firstInWindow !== undefined && firstInWindow > lastSeenEntryId) {
-        const missed = await entriesAfter(handle.conversation, lastSeenEntryId, this.context);
-        effectiveView = viewWithEntries(view, missed);
-      }
-      const fullEntries = effectiveView.entries.some((e) => e.head !== undefined)
-        ? await allEntries(handle.conversation, this.context)
+
+      const live = liveStateOf(view);
+      const foreign = isForeignRunView(live);
+      const effectiveEntries = await mergeAndExtractEntries(view, settledCeilingEntryId);
+
+      // Mask live presentation belonging to a queued follow-up run so it never leaks into this run.
+      const sanitizedView: ConversationView = foreign
+        ? {
+            conversation: view.conversation,
+            entries: effectiveEntries,
+            before: view.before,
+            docs: { ...view.docs, "pi.live": {} },
+          }
+        : viewWithEntries(view, effectiveEntries);
+
+      const hasRewrite = effectiveEntries.some(
+        (entry) => entry.head !== undefined || (entry.edits !== undefined && entry.edits.length > 0),
+      );
+      const contextView = hasRewrite
+        ? await handle.conversation.context(
+            this.context,
+            settledCeilingEntryId !== undefined
+              ? { at: settledCeilingEntryId as EntryId }
+              : undefined,
+          )
         : undefined;
 
       const events = projector.push({
         kind: "view",
-        view: effectiveView,
-        ...(fullEntries !== undefined ? { fullEntries } : {}),
+        view: sanitizedView,
+        ...(contextView !== undefined ? { contextView } : {}),
       });
       if (events.length > 0) {
         recordTools(events);
         await this.log.append(threadId, runId, events);
       }
 
-      const newest = effectiveView.entries.at(-1)?.id;
+      const newest = effectiveEntries.at(-1)?.id;
       if (newest !== undefined && newest > lastSeenEntryId) {
         lastSeenEntryId = newest;
-      }
-
-      const live = liveStateOf(effectiveView);
-      if (live.run !== undefined) {
-        observedRun = true;
       }
 
       if (projector.isTerminated) {
@@ -600,22 +701,184 @@ export class PiDurableAguiController {
       if (await maybeInterrupt()) {
         return;
       }
+    };
 
-      if (observedRun && live.run === undefined && live.runFailure === undefined) {
-        const finishEvents = projector.finish({ type: "success" });
-        if (finishEvents.length > 0) {
-          await this.log.append(threadId, runId, finishEvents);
+    const settleFromSubmission = async (settled: SettledSubmissionRecord): Promise<void> => {
+      if (stopped || projector.isTerminated) {
+        return;
+      }
+
+      if (settled.status === "done" && settled.type !== "write") {
+        const answerId = settled.answer as number;
+        settledCeilingEntryId = answerId;
+        const remaining = await entriesInRange(
+          handle.conversation,
+          lastSeenEntryId,
+          answerId,
+          this.context,
+        );
+        if (remaining.length > 0) {
+          const snap = await snapshotViewOf(handle.conversation, this.context);
+          const hasRewrite = remaining.some(
+            (e) => e.head !== undefined || (e.edits !== undefined && e.edits.length > 0),
+          );
+          const contextView = hasRewrite
+            ? await handle.conversation.context(this.context, { at: answerId as EntryId })
+            : undefined;
+          const events = projector.push({
+            kind: "view",
+            view: {
+              conversation: snap.conversation,
+              entries: remaining,
+              before: snap.before,
+              docs: { ...snap.docs, "pi.live": {} },
+            },
+            ...(contextView !== undefined ? { contextView } : {}),
+          });
+          if (events.length > 0) {
+            recordTools(events);
+            await this.log.append(threadId, runId, events);
+          }
+          lastSeenEntryId = Math.max(lastSeenEntryId, remaining.at(-1)!.id);
+        }
+
+        if (!projector.isTerminated) {
+          const finishEvents = projector.finish({ type: "success" });
+          if (finishEvents.length > 0) {
+            await this.log.append(threadId, runId, finishEvents);
+          }
+        }
+        await cleanup();
+        return;
+      }
+
+      if (settled.status === "unanswered") {
+        const detail =
+          typeof settled.detail === "string"
+            ? settled.detail
+            : settled.detail !== undefined
+              ? JSON.stringify(settled.detail)
+              : settled.reason;
+        if (settled.reason === "aborted") {
+          const abortEvents =
+            this.projectorDefaults.abortTerminal === "cancelled"
+              ? projector.finish({ type: "cancelled" })
+              : projector.fail(detail, "aborted");
+          if (abortEvents.length > 0) {
+            await this.log.append(threadId, runId, abortEvents);
+          }
+        } else {
+          const errEvents = projector.fail(detail, settled.reason);
+          if (errEvents.length > 0) {
+            await this.log.append(threadId, runId, errEvents);
+          }
         }
         await cleanup();
       }
     };
 
-    const approvalsWatch = this.enableApprovals
-      ? await handle.harness.watchDoc(ApprovalsDoc, handle.conversation.id, this.context)
+    const observation = await handle.harness.observeConversation(
+      handle.conversation.id,
+      {
+        advance: (call) => {
+          enqueue(async () => {
+            if (stopped || projector.isTerminated) {
+              return;
+            }
+            if (call.kind !== "value") {
+              const events = projector.fail(String(call.error), "watch_failed");
+              if (events.length > 0) {
+                await this.log.append(threadId, runId, events);
+              }
+              await cleanup();
+              return;
+            }
+            await processView(call.value);
+          });
+        },
+        end: (end) => {
+          if (end.kind === "failed" || end.kind === "listener_error") {
+            enqueue(async () => {
+              if (!projector.isTerminated) {
+                const events = projector.fail(String(end.error), "observation_failed");
+                if (events.length > 0) {
+                  await this.log.append(threadId, runId, events);
+                }
+              }
+              await cleanup();
+            });
+          }
+        },
+      },
+      this.context,
+      this.conversationWindow,
+    );
+
+    transcript.merge(observation.value);
+
+    const initialContext = params.emitInitialSnapshot
+      ? await handle.conversation.context(this.context)
       : undefined;
-    const taskGraphWatch = this.watchTaskGraph
-      ? await handle.harness.watchTaskGraph(this.context)
+    const initialEvents = projector.prime(observation.value, {
+      upToEntryId: params.afterEntryId,
+      ...(initialContext !== undefined ? { contextView: initialContext } : {}),
+      emitMessagesSnapshot: params.emitInitialSnapshot,
+    });
+    if (initialEvents.length > 0) {
+      await this.log.append(threadId, runId, initialEvents);
+    }
+
+    const approvalsObs = this.enableApprovals
+      ? await handle.harness.observeDoc(
+          ApprovalsDoc,
+          handle.conversation.id,
+          {
+            advance: (call) => {
+              enqueue(async () => {
+                if (stopped || projector.isTerminated || call.kind !== "value") {
+                  return;
+                }
+                currentApprovals = call.value.calls;
+                await maybeInterrupt();
+              });
+            },
+            end: () => {},
+          },
+          this.context,
+        )
       : undefined;
+    if (approvalsObs !== undefined) {
+      currentApprovals = approvalsObs.value.calls;
+    }
+
+    const taskGraphObs = this.watchTaskGraph
+      ? await handle.harness.observeTaskGraph(
+          {
+            advance: (call) => {
+              enqueue(async () => {
+                if (stopped || projector.isTerminated || call.kind !== "value") {
+                  return;
+                }
+                currentTaskGraph = call.value.tasks;
+                const events = projector.push({
+                  kind: "task_graph",
+                  conversationId: handle.conversation.id,
+                  graph: call.value,
+                });
+                if (events.length > 0) {
+                  await this.log.append(threadId, runId, events);
+                }
+                await maybeInterrupt();
+              });
+            },
+            end: () => {},
+          },
+          this.context,
+        )
+      : undefined;
+    if (taskGraphObs !== undefined) {
+      currentTaskGraph = taskGraphObs.value.tasks;
+    }
 
     const cleanup = async (): Promise<void> => {
       if (stopped) {
@@ -625,67 +888,55 @@ export class PiDurableAguiController {
       if (this.watchers.get(threadId)?.runId === runId) {
         this.watchers.delete(threadId);
       }
-      await Promise.allSettled([
-        watch.stop(),
-        approvalsWatch?.stop(),
-        taskGraphWatch?.stop(),
-      ]);
+      observation.detach();
+      approvalsObs?.detach();
+      taskGraphObs?.detach();
       resolveDone?.();
     };
 
-    if (params.replayUnseenAfterEntryId) {
-      enqueue(async () => {
-        const unseen = await entriesAfter(handle.conversation, params.afterEntryId, this.context);
-        await processView(viewWithEntries(watch.value, unseen));
-      });
+    const bindSubmission = (submissionId: SubmissionId): void => {
+      if (boundSubmissionId !== undefined) {
+        return;
+      }
+      boundSubmissionId = submissionId;
+      void (async () => {
+        const sub = await handle.harness.submission(submissionId, this.context);
+        if (sub === undefined) {
+          return;
+        }
+        try {
+          const settled = await sub.wait(this.context);
+          enqueue(async () => {
+            await settleFromSubmission(settled);
+          });
+        } catch {
+          // Harness closed cleanly while waiting; do not emit synthetic failure on clean shutdown.
+        }
+      })();
+    };
+
+    if (params.submissionId !== undefined) {
+      bindSubmission(params.submissionId);
     }
 
-    watch.start(async (call) => {
+    if (params.replayUnseenAfterEntryId) {
       enqueue(async () => {
-        if (stopped || projector.isTerminated) {
-          return;
-        }
-        if (call.kind !== "value") {
-          const events = projector.fail(String(call.error), "watch_failed");
-          if (events.length > 0) {
-            await this.log.append(threadId, runId, events);
-          }
-          await cleanup();
-          return;
-        }
-        await processView(call.value);
-      });
-    });
-
-    approvalsWatch?.start(async (call) => {
-      enqueue(async () => {
-        if (stopped || projector.isTerminated || call.kind !== "value") {
-          return;
-        }
-        currentApprovals = call.value.calls;
-        await maybeInterrupt();
-      });
-    });
-
-    taskGraphWatch?.start(async (call) => {
-      enqueue(async () => {
-        if (stopped || projector.isTerminated || call.kind !== "value") {
-          return;
-        }
-        const events = projector.push({
-          kind: "task_graph",
-          conversationId: handle.conversation.id,
-          graph: call.value,
-        });
-        if (events.length > 0) {
-          await this.log.append(threadId, runId, events);
+        const unseen = await entriesInRange(
+          handle.conversation,
+          params.afterEntryId,
+          undefined,
+          this.context,
+        );
+        if (unseen.length > 0) {
+          await processView(viewWithEntries(observation.value, unseen));
         }
       });
-    });
+    }
 
     const watcher: ActiveWatcher = {
       runId,
       done,
+      bindSubmission,
       stop: cleanup,
     };
     this.watchers.set(threadId, watcher);
@@ -694,7 +945,7 @@ export class PiDurableAguiController {
 
   /**
    * Ensures any active durable run on `threadId` (including one resumed after a process restart)
-   * has a live detached watcher projecting into `eventLog`.
+   * has a live detached observer projecting into `eventLog`.
    */
   async ensureAttached(threadId: string): Promise<void> {
     if (this.watchers.has(threadId)) {
@@ -705,78 +956,118 @@ export class PiDurableAguiController {
     if (meta.runId === null) {
       return;
     }
-    const snapshot = await snapshotViewOf(handle.conversation, this.context);
-    const live = liveStateOf(snapshot);
+
     const existingEvents = await this.log.readAfter(threadId);
     const runEvents = existingEvents.filter((record) => record.runId === meta.runId);
-    const alreadyTerminated = runEvents.some((record) => isTerminalEvent(record.event));
-    if (alreadyTerminated) {
+    if (runEvents.some((record) => isTerminalEvent(record.event))) {
       return;
     }
 
-    const alreadyStarted = runEvents.some((record) => record.event.type === EventType.RUN_STARTED);
-    if (live.run !== undefined || live.runFailure !== undefined || !alreadyTerminated) {
-      // Find the newest entry already emitted in the event log so we don't replay duplicates
-      // after a process restart; re-attach from the live boundary.
-      const lastEmittedEntryId = this.findLastEmittedEntryId(runEvents, meta.afterEntryId);
-      const watcher = await this.startDetachedWatcher({
+    const submission =
+      meta.submissionId !== null
+        ? await handle.harness.submission(meta.submissionId as SubmissionId, this.context)
+        : undefined;
+    const subStatus = submission !== undefined ? await submission.status(this.context) : undefined;
+    const snapshot = await snapshotViewOf(handle.conversation, this.context);
+    const live = liveStateOf(snapshot);
+
+    // If the durable submission already settled while this process was down, no active watcher needed.
+    if (
+      subStatus !== undefined &&
+      (subStatus.status === "done" || subStatus.status === "unanswered") &&
+      live.run === undefined
+    ) {
+      return;
+    }
+
+    if (live.run !== undefined || subStatus?.status === "placed" || subStatus?.status === "queued") {
+      const currentNewest = await newestEntryId(handle.conversation, this.context);
+      await this.startDetachedWatcher({
         threadId,
         runId: meta.runId,
         handle,
-        afterEntryId: lastEmittedEntryId,
-        emitRunStarted: !alreadyStarted,
+        afterEntryId: currentNewest,
+        ...(meta.submissionId !== null ? { submissionId: meta.submissionId as SubmissionId } : {}),
+        emitRunStarted: false,
         emitInitialSnapshot: false,
-        replayUnseenAfterEntryId: true,
+        replayUnseenAfterEntryId: false,
       });
-
-      // If the durable run already finished while this process was down, synthesize finalization.
-      if (live.run === undefined && live.runFailure === undefined) {
-        const afterReplay = await this.log.readAfter(threadId);
-        const stillOpen = !afterReplay.some(
-          (record) => record.runId === meta.runId && isTerminalEvent(record.event),
-        );
-        if (stillOpen) {
-          await watcher.stop();
-          await this.log.append(threadId, meta.runId, [
-            {
-              type: EventType.RUN_FINISHED,
-              threadId,
-              runId: meta.runId,
-              outcome: { type: "success" },
-              timestamp: Date.now(),
-            },
-          ]);
-        }
-      }
     }
   }
 
-  private findLastEmittedEntryId(
-    runEvents: readonly StoredAguiEvent[],
-    fallbackAfterEntryId: number,
-  ): number {
-    let highest = fallbackAfterEntryId;
-    for (const record of runEvents) {
-      if (
-        record.event.type === EventType.TEXT_MESSAGE_START ||
-        record.event.type === EventType.TEXT_MESSAGE_END
-      ) {
-        const match = /^entry-(\d+)$/.exec(record.event.messageId);
-        if (match !== null) {
-          const parsed = Number.parseInt(match[1]!, 10);
-          if (parsed > highest) {
-            highest = parsed;
-          }
-        }
+  private async buildResyncEvents(
+    threadId: string,
+    includeRunStarted: boolean,
+  ): Promise<Event[]> {
+    const handle = await this.resolveThread(threadId);
+    const [contextView, meta, snapshot] = await Promise.all([
+      handle.conversation.context(this.context),
+      this.readRunMeta(handle),
+      snapshotViewOf(handle.conversation, this.context),
+    ]);
+    const live = liveStateOf(snapshot);
+    const events: Event[] = [];
+
+    if (includeRunStarted && meta.runId !== null) {
+      events.push({
+        type: EventType.RUN_STARTED,
+        threadId,
+        runId: meta.runId,
+        timestamp: Date.now(),
+      });
+    }
+
+    events.push(
+      projectMessagesSnapshot(contextView, {
+        includeReasoning: this.projectorDefaults.includeReasoningInSnapshot ?? true,
+        timestamp: Date.now(),
+      }),
+    );
+
+    // If the durable run already finished while the process was down, close the resync stream cleanly.
+    if (meta.runId !== null && live.run === undefined) {
+      const submission =
+        meta.submissionId !== null
+          ? await handle.harness.submission(meta.submissionId as SubmissionId, this.context)
+          : undefined;
+      const subStatus = submission !== undefined ? await submission.status(this.context) : undefined;
+      if (subStatus?.status === "unanswered") {
+        const detail =
+          typeof subStatus.detail === "string" ? subStatus.detail : subStatus.reason;
+        events.push(
+          subStatus.reason === "aborted" && this.projectorDefaults.abortTerminal === "cancelled"
+            ? {
+                type: EventType.RUN_FINISHED,
+                threadId,
+                runId: meta.runId,
+                outcome: { type: "cancelled" },
+                timestamp: Date.now(),
+              }
+            : {
+                type: EventType.RUN_ERROR,
+                message: detail,
+                code: subStatus.reason,
+                timestamp: Date.now(),
+              },
+        );
+      } else {
+        events.push({
+          type: EventType.RUN_FINISHED,
+          threadId,
+          runId: meta.runId,
+          outcome: { type: "success" },
+          timestamp: Date.now(),
+        });
       }
     }
-    return highest;
+
+    return events;
   }
 
   /**
    * Executes an AG-UI `POST /run` request: validates `RunAgentInput`, enforces `requestId`
-   * idempotency, submits user input or approval resumes to Pi Durable, and streams the run's
-   * persisted AG-UI events (stopping at that run's terminal event).
+   * idempotency, submits user input or native `ToolPark` approval resumes to Pi Durable, and
+   * streams persisted/buffered AG-UI events bounded strictly to this run's causal settlement.
    */
   async run(
     rawInput: unknown,
@@ -795,7 +1086,7 @@ export class PiDurableAguiController {
     const parsed = parseRunAgentInput(rawInput, {
       ...(options.requestId !== undefined ? { requestId: options.requestId } : {}),
     });
-    const { input, requestId, lastUserInput, resume } = parsed;
+    const { input, requestId, lastUserInput, lastUserMessageId, resume } = parsed;
     const { threadId } = input;
     let { runId } = input;
 
@@ -810,8 +1101,11 @@ export class PiDurableAguiController {
       const stream = followEventLog(this.log, threadId, {
         ...(options.fromCursor !== undefined ? { fromCursor: options.fromCursor } : {}),
         ...(options.signal !== undefined ? { signal: options.signal } : {}),
-        filter: (record) => record.runId === runId,
-        stopAfter: (record) => record.runId === runId && isTerminalEvent(record.event),
+        maxBufferedEvents: this.maxSubscriberBuffer,
+        filter: (record) => record.runId === runId || record.runId === "resync",
+        stopAfter: (record) =>
+          (record.runId === runId || record.runId === "resync") && isTerminalEvent(record.event),
+        onResync: () => this.buildResyncEvents(threadId, true),
       });
       return { threadId, runId, requestId, stream };
     }
@@ -835,11 +1129,12 @@ export class PiDurableAguiController {
     const startCursor = (await this.log.latestCursor(threadId)) ?? "0";
     const beforeId = await newestEntryId(handle.conversation, this.context);
 
-    await this.saveRunMeta(handle, {
-      runId,
-      requestId,
-      afterEntryId: beforeId,
-    });
+    // Ensure approvals doc exists BEFORE starting observeDoc so we don't miss the first approval write.
+    if (this.enableApprovals) {
+      await handle.conversation.commit(async (tx) => {
+        await tx.doc(ApprovalsDoc, handle.conversation.id);
+      }, this.context);
+    }
 
     const watcher = await this.startDetachedWatcher({
       threadId,
@@ -847,12 +1142,21 @@ export class PiDurableAguiController {
       ...(input.parentRunId !== undefined ? { parentRunId: input.parentRunId } : {}),
       handle,
       afterEntryId: beforeId,
+      ...(resume.length > 0 && meta.submissionId !== null
+        ? { submissionId: meta.submissionId as SubmissionId }
+        : {}),
       emitRunStarted: true,
       emitInitialSnapshot: options.emitInitialSnapshot ?? false,
       replayUnseenAfterEntryId: false,
     });
 
     if (resume.length > 0) {
+      await this.saveRunMeta(handle, {
+        runId,
+        requestId,
+        submissionId: meta.submissionId,
+        afterEntryId: beforeId,
+      });
       await commitApprovalDecisions(handle.conversation, resume, this.context);
     } else {
       if (lastUserInput === undefined) {
@@ -867,35 +1171,35 @@ export class PiDurableAguiController {
           type: "input",
           content: lastUserInput,
           requestId,
+          ...(lastUserMessageId !== undefined
+            ? {
+                entry: {
+                  kind: AGUI_USER_ENTRY_KIND,
+                  data: { messageId: lastUserMessageId },
+                },
+              }
+            : {}),
         },
         this.context,
       );
-      const status = (await submission.status(this.context)).status;
-      if (status === "done" || status === "unanswered") {
-        await watcher.stop();
-        const existingForRun = (await this.log.readAfter(threadId, startCursor)).some(
-          (record) => record.runId === runId && isTerminalEvent(record.event),
-        );
-        if (!existingForRun) {
-          await this.log.append(threadId, runId, [
-            {
-              type: EventType.RUN_FINISHED,
-              threadId,
-              runId,
-              outcome: { type: "success" },
-              timestamp: Date.now(),
-            },
-          ]);
-        }
-      }
+      await this.saveRunMeta(handle, {
+        runId,
+        requestId,
+        submissionId: submission.id,
+        afterEntryId: beforeId,
+      });
+      watcher.bindSubmission(submission.id);
     }
 
     const followFrom = options.fromCursor ?? startCursor;
     const stream = followEventLog(this.log, threadId, {
       fromCursor: followFrom,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
-      filter: (record) => record.runId === runId,
-      stopAfter: (record) => record.runId === runId && isTerminalEvent(record.event),
+      maxBufferedEvents: this.maxSubscriberBuffer,
+      filter: (record) => record.runId === runId || record.runId === "resync",
+      stopAfter: (record) =>
+        (record.runId === runId || record.runId === "resync") && isTerminalEvent(record.event),
+      onResync: () => this.buildResyncEvents(threadId, false),
     });
 
     return { threadId, runId, requestId, stream };
@@ -912,7 +1216,9 @@ export class PiDurableAguiController {
       case "prompt": {
         const content = aguiContentToPiUserInput(req.content as string | ContentPart[]);
         const requestId =
-          req.requestId ?? req.runId ?? `ctrl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+          req.requestId ??
+          req.runId ??
+          `ctrl-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
         const runId = req.runId ?? requestId;
         const meta = await this.readRunMeta(handle);
 
@@ -925,15 +1231,16 @@ export class PiDurableAguiController {
             threadId: req.threadId,
             runId: existing.runId,
             requestId,
+            ...(existing.submissionId !== null ? { submissionId: existing.submissionId } : {}),
             status: "deduplicated",
             cursor: await this.log.latestCursor(req.threadId),
           };
         }
 
         const beforeId = await newestEntryId(handle.conversation, this.context);
+        let watcher: ActiveWatcher | undefined;
         if (!this.watchers.has(req.threadId)) {
-          await this.saveRunMeta(handle, { runId, requestId, afterEntryId: beforeId });
-          await this.startDetachedWatcher({
+          watcher = await this.startDetachedWatcher({
             threadId: req.threadId,
             runId,
             handle,
@@ -949,9 +1256,21 @@ export class PiDurableAguiController {
             content,
             requestId,
             ...(req.whenBusy !== undefined ? { whenBusy: req.whenBusy } : {}),
+            ...(req.messageId !== undefined
+              ? { entry: { kind: AGUI_USER_ENTRY_KIND, data: { messageId: req.messageId } } }
+              : {}),
           },
           this.context,
         );
+        if (watcher !== undefined) {
+          await this.saveRunMeta(handle, {
+            runId,
+            requestId,
+            submissionId: submission.id,
+            afterEntryId: beforeId,
+          });
+          watcher.bindSubmission(submission.id);
+        }
         const rec = await submission.status(this.context);
         return {
           ok: true,
@@ -975,6 +1294,9 @@ export class PiDurableAguiController {
             whenBusy: "steer",
             ...(req.whenIdle !== undefined ? { whenIdle: req.whenIdle } : {}),
             ...(requestId !== undefined ? { requestId } : {}),
+            ...(req.messageId !== undefined
+              ? { entry: { kind: AGUI_USER_ENTRY_KIND, data: { messageId: req.messageId } } }
+              : {}),
           },
           this.context,
         );
@@ -999,6 +1321,9 @@ export class PiDurableAguiController {
             content,
             whenBusy: "followUp",
             ...(requestId !== undefined ? { requestId } : {}),
+            ...(req.messageId !== undefined
+              ? { entry: { kind: AGUI_USER_ENTRY_KIND, data: { messageId: req.messageId } } }
+              : {}),
           },
           this.context,
         );
@@ -1021,13 +1346,7 @@ export class PiDurableAguiController {
           req.background !== undefined ? { background: req.background } : undefined,
         );
         if (activeWatcher !== undefined) {
-          const postAbort = await snapshotViewOf(handle.conversation, this.context);
-          const live = liveStateOf(postAbort);
-          if (live.run === undefined && live.runFailure === undefined) {
-            await activeWatcher.stop();
-          } else {
-            await activeWatcher.done;
-          }
+          await activeWatcher.done;
         }
         return {
           ok: true,
@@ -1049,12 +1368,14 @@ export class PiDurableAguiController {
           if (!check.ok) {
             throw new HttpStatusError(409, check.error);
           }
+          const meta = await this.readRunMeta(handle);
           const runId = req.runId ?? `resume-${Date.now().toString(36)}`;
           if (!this.watchers.has(req.threadId)) {
             const beforeId = await newestEntryId(handle.conversation, this.context);
             await this.saveRunMeta(handle, {
               runId,
               requestId: runId,
+              submissionId: meta.submissionId,
               afterEntryId: beforeId,
             });
             await this.startDetachedWatcher({
@@ -1062,6 +1383,9 @@ export class PiDurableAguiController {
               runId,
               handle,
               afterEntryId: beforeId,
+              ...(meta.submissionId !== null
+                ? { submissionId: meta.submissionId as SubmissionId }
+                : {}),
               emitRunStarted: true,
               emitInitialSnapshot: false,
               replayUnseenAfterEntryId: false,
@@ -1100,8 +1424,9 @@ export class PiDurableAguiController {
   }
 
   /**
-   * Streams persisted + live events for `threadId` starting strictly after `fromCursor`.
-   * Automatically re-attaches to a resumed durable run if needed. Never re-executes submissions.
+   * Streams persisted/buffered + live events for `threadId` starting strictly after `fromCursor`.
+   * On cross-epoch reconnect (process restart) or ring eviction, automatically reconciles via
+   * authoritative `MESSAGES_SNAPSHOT` from `Conversation.context()` before streaming live deltas.
    */
   async events(
     threadId: string,
@@ -1115,19 +1440,21 @@ export class PiDurableAguiController {
     return followEventLog(this.log, threadId, {
       ...(options.fromCursor !== undefined ? { fromCursor: options.fromCursor } : {}),
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      maxBufferedEvents: this.maxSubscriberBuffer,
       ...(options.stopOnTerminal === true
         ? { stopAfter: (record) => isTerminalEvent(record.event) }
         : {}),
+      onResync: () => this.buildResyncEvents(threadId, false),
     });
   }
 
   /**
-   * Returns the authoritative snapshot of `threadId` directly from Pi Durable storage.
+   * Returns the authoritative snapshot of `threadId` directly from Pi Durable `Conversation.context()`.
    */
   async snapshot(threadId: string): Promise<ThreadSnapshot> {
     const handle = await this.resolveThread(threadId);
-    const [entries, view, meta, cursor, calls] = await Promise.all([
-      allEntries(handle.conversation, this.context),
+    const [contextView, view, meta, cursor, calls] = await Promise.all([
+      handle.conversation.context(this.context),
       snapshotViewOf(handle.conversation, this.context),
       this.readRunMeta(handle),
       this.log.latestCursor(threadId),
@@ -1143,15 +1470,15 @@ export class PiDurableAguiController {
     return {
       threadId,
       cursor,
-      messages: projectEntriesToAguiMessages(entries, {
+      messages: projectContextViewToAguiMessages(contextView, {
         includeReasoning: this.projectorDefaults.includeReasoningInSnapshot ?? true,
-        activeOnly: true,
       }),
       activeRun:
         meta.runId !== null
           ? {
               runId: meta.runId,
               requestId: meta.requestId,
+              submissionId: meta.submissionId,
               running,
             }
           : null,
@@ -1219,7 +1546,7 @@ export class PiDurableAguiController {
     };
   }
 
-  /** Stops all in-process background watchers without aborting durable Pi Durable runs. */
+  /** Stops all in-process observers without aborting durable Pi Durable runs. */
   async close(): Promise<void> {
     await Promise.allSettled([...this.watchers.values()].map((watcher) => watcher.stop()));
     this.watchers.clear();

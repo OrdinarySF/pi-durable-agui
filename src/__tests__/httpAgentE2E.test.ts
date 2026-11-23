@@ -5,6 +5,7 @@ import { buildResumeArray, HttpAgent, type Interrupt } from "@ag-ui/client";
 import { describe, expect, it, vi } from "vitest";
 
 import { PiDurableAguiController } from "../controller.js";
+import { parseCursor } from "../eventLog.js";
 import { createAguiFetchHandler } from "../http.js";
 import { createTestDurableRuntime } from "./testHarness.js";
 
@@ -150,7 +151,7 @@ describe("Official @ag-ui/client HttpAgent E2E wire validation", () => {
         messages: Array<{ role: string; content?: string }>;
       };
       expect(snapshot.threadId).toBe("e2e-thread-2");
-      expect(Number(snapshot.cursor)).toBeGreaterThan(0);
+      expect(parseCursor(snapshot.cursor)).toBeGreaterThan(0);
       expect(
         snapshot.messages.some(
           (m) => m.role === "assistant" && m.content === "Tool finished with: 42",

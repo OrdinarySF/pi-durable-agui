@@ -19,15 +19,18 @@ import type {
   Usage as PiUsage,
   UserMessage as PiUserMessage,
 } from "@earendil-works/pi-ai";
-import type { EntryRecord, UsageState } from "@earendil-works/pi-durable";
+import type { ContextView, EntryRecord, UsageState } from "@earendil-works/pi-durable";
+
+export const AGUI_USER_ENTRY_KIND = "agui.user";
 
 export function modelMessagesOf(entry: EntryRecord): readonly PiMessage[] {
   return entry.model ?? [];
 }
 
 /**
- * Resolves the active transcript entries from a fork-aware entry sequence by applying the newest
- * head marker (`pi.compaction` or `pi.reset`), matching Pi Durable's `ContextView` rules.
+ * Fallback active-entry resolver for offline `ConversationView` snapshots where a full
+ * `ContextView` from `conversation.context()` is unavailable. Applies both `head` markers and
+ * `edits` (`omit` / `replace`) over the visible entries.
  */
 export function resolveActiveEntries(entries: readonly EntryRecord[]): EntryRecord[] {
   let latestHeadIndex = -1;
@@ -92,6 +95,17 @@ export function entryMessageId(entryId: number): string {
   return `entry-${entryId}`;
 }
 
+/**
+ * Canonical assistant message ID keyed by Pi Durable's `GenerationTask` ID (`live.run.taskId`
+ * during streaming, `entry.byTaskId` once committed), guaranteeing exact ID conservation between
+ * incremental streaming events and authoritative snapshots.
+ */
+export function assistantTaskMessageId(taskId: number, subagentRunId?: string): string {
+  return subagentRunId === undefined
+    ? `msg-task-${taskId}`
+    : `msg-${subagentRunId}-task-${taskId}`;
+}
+
 export function toolResultMessageId(toolCallId: string): string {
   return `msg-tool-${toolCallId}`;
 }
@@ -100,11 +114,48 @@ export function reasoningMessageId(parentMessageId: string, contentIndex: number
   return `${parentMessageId}-reasoning-${contentIndex}`;
 }
 
+function userEntryMessageId(entry: EntryRecord): string {
+  if (
+    entry.kind === AGUI_USER_ENTRY_KIND &&
+    typeof entry.data === "object" &&
+    entry.data !== null &&
+    !Array.isArray(entry.data)
+  ) {
+    const customId = (entry.data as Record<string, unknown>)["messageId"];
+    if (typeof customId === "string" && customId.length > 0) {
+      return customId;
+    }
+  }
+  return entryMessageId(entry.id);
+}
+
+export function canonicalMessageIdForEntry(
+  entry: EntryRecord,
+  message: PiMessage,
+  indexInEntry: number,
+  totalInEntry: number,
+  subagentRunId?: string,
+): string {
+  if (message.role === "toolResult") {
+    return toolResultMessageId(message.toolCallId);
+  }
+  let base: string;
+  if (message.role === "user") {
+    base = userEntryMessageId(entry);
+  } else if (message.role === "assistant" && entry.byTaskId !== undefined) {
+    base = assistantTaskMessageId(entry.byTaskId, subagentRunId);
+  } else {
+    base = entryMessageId(entry.id);
+  }
+  return totalInEntry === 1 ? base : `${base}-${indexInEntry}`;
+}
+
 export type ProjectMessagesOptions = {
   /** Include reasoning blocks from assistant entries as AG-UI `reasoning` messages. Default: true. */
   readonly includeReasoning?: boolean;
-  /** Apply the newest compaction/reset head marker before projecting. Default: true. */
+  /** Apply `head` / `edits` filtering when projecting raw `EntryRecord[]`. Default: true. */
   readonly activeOnly?: boolean;
+  readonly subagentRunId?: string;
 };
 
 function projectUserMessage(id: string, message: PiUserMessage): AguiUserMessage {
@@ -187,6 +238,65 @@ function projectToolResultMessage(message: PiToolResultMessage): AguiToolMessage
   return toolMessage;
 }
 
+function projectEntryContributions(
+  entry: EntryRecord,
+  contributions: readonly PiMessage[],
+  includeReasoning: boolean,
+  subagentRunId: string | undefined,
+): AguiMessage[] {
+  const messages: AguiMessage[] = [];
+  for (let idx = 0; idx < contributions.length; idx += 1) {
+    const message = contributions[idx];
+    if (message === undefined) {
+      continue;
+    }
+    const id = canonicalMessageIdForEntry(
+      entry,
+      message,
+      idx,
+      contributions.length,
+      subagentRunId,
+    );
+
+    if (message.role === "user") {
+      messages.push(projectUserMessage(id, message));
+    } else if (message.role === "assistant") {
+      messages.push(...projectAssistantMessages(id, message, includeReasoning));
+    } else if (message.role === "toolResult") {
+      messages.push(projectToolResultMessage(message));
+    }
+  }
+  return messages;
+}
+
+/**
+ * Authoritatively projects Pi Durable's `ContextView` (returned by `conversation.context()`) into
+ * AG-UI messages. Respects `head` markers, `ContextEdit` (`omit` / `replace`), and excluded
+ * `stopReason`s exactly as Pi Durable feeds them to the model.
+ */
+export function projectContextViewToAguiMessages(
+  contextView: ContextView,
+  options: Omit<ProjectMessagesOptions, "activeOnly"> = {},
+): AguiMessage[] {
+  const includeReasoning = options.includeReasoning ?? true;
+  const messages: AguiMessage[] = [];
+  for (let i = 0; i < contextView.entries.length; i += 1) {
+    const entry = contextView.entries[i];
+    const contributions = contextView.contributions[i];
+    if (entry === undefined || contributions === undefined || contributions.length === 0) {
+      continue;
+    }
+    messages.push(
+      ...projectEntryContributions(entry, contributions, includeReasoning, options.subagentRunId),
+    );
+  }
+  return messages;
+}
+
+/**
+ * Projects raw `EntryRecord[]` into AG-UI messages, applying `head` markers, `ContextEdit`
+ * overrides, and excluding aborted/error assistant fragments when `activeOnly` is true.
+ */
 export function projectEntriesToAguiMessages(
   entries: readonly EntryRecord[],
   options: ProjectMessagesOptions = {},
@@ -194,38 +304,49 @@ export function projectEntriesToAguiMessages(
   const includeReasoning = options.includeReasoning ?? true;
   const activeOnly = options.activeOnly ?? true;
   const sourceEntries = activeOnly ? resolveActiveEntries(entries) : entries;
-  const messages: AguiMessage[] = [];
 
-  for (const entry of sourceEntries) {
-    const modelMessages = modelMessagesOf(entry);
-    for (let idx = 0; idx < modelMessages.length; idx += 1) {
-      const message = modelMessages[idx];
-      if (message === undefined) {
+  const overrides = new Map<number, readonly PiMessage[]>();
+  if (activeOnly) {
+    for (const entry of sourceEntries) {
+      if (entry.edits === undefined) {
         continue;
       }
-      const id =
-        modelMessages.length === 1 ? entryMessageId(entry.id) : `${entryMessageId(entry.id)}-${idx}`;
-
-      if (message.role === "user") {
-        messages.push(projectUserMessage(id, message));
-      } else if (message.role === "assistant") {
-        messages.push(...projectAssistantMessages(id, message, includeReasoning));
-      } else if (message.role === "toolResult") {
-        messages.push(projectToolResultMessage(message));
+      for (const edit of entry.edits) {
+        if (edit.action === "omit") {
+          overrides.set(edit.target as number, []);
+        } else {
+          overrides.set(edit.target as number, edit.messages);
+        }
       }
     }
   }
 
+  const messages: AguiMessage[] = [];
+  for (const entry of sourceEntries) {
+    let contributions = overrides.get(entry.id) ?? modelMessagesOf(entry);
+    if (activeOnly && !overrides.has(entry.id)) {
+      contributions = contributions.filter(
+        (m) => !(m.role === "assistant" && (m.stopReason === "error" || m.stopReason === "aborted")),
+      );
+    }
+    messages.push(
+      ...projectEntryContributions(entry, contributions, includeReasoning, options.subagentRunId),
+    );
+  }
   return messages;
 }
 
 export function projectMessagesSnapshot(
-  entries: readonly EntryRecord[],
+  entriesOrContext: readonly EntryRecord[] | ContextView,
   options: ProjectMessagesOptions & { readonly timestamp?: number } = {},
 ): MessagesSnapshotEvent {
+  const messages = Array.isArray(entriesOrContext)
+    ? projectEntriesToAguiMessages(entriesOrContext, options)
+    : projectContextViewToAguiMessages(entriesOrContext as ContextView, options);
+
   const event: MessagesSnapshotEvent = {
     type: EventType.MESSAGES_SNAPSHOT,
-    messages: projectEntriesToAguiMessages(entries, options),
+    messages,
   };
   if (options.timestamp !== undefined) {
     event.timestamp = options.timestamp;
