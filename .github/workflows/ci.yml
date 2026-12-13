@@ -11,7 +11,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        node-version: [20, 22, 24]
+        # Pi Durable requires Node >=22.19.0. Exercise both sides of the 1.6.1 ToolPark change.
+        include:
+          - node-version: 22.19.0
+            pi-version: 1.6.0
+          - node-version: 22
+            pi-version: 1.6.1
+          - node-version: 24
+            pi-version: 1.10.0
     steps:
       - uses: actions/checkout@v4
 
@@ -25,6 +32,10 @@ jobs:
           cache: pnpm
 
       - run: pnpm install --frozen-lockfile
+
+      - name: Test against Pi ${{ matrix.pi-version }}
+        if: matrix.pi-version != '1.6.0'
+        run: pnpm add -D -E @earendil-works/{chord,pi-ai,pi-durable,pi-schema}@${{ matrix.pi-version }}
 
       - run: pnpm run typecheck
 
