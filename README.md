@@ -1,6 +1,6 @@
 # pi-durable-agui
 
-Coalescing-safe projection, bounded epoch-cursor replay, and Web Fetch/SSE adapter from [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) (`1.6.x`) to the [AG-UI](https://docs.ag-ui.com/) protocol (`1.0`).
+Coalescing-safe projection, bounded epoch-cursor replay, and Web Fetch/SSE adapter from [`@earendil-works/pi-durable`](https://www.npmjs.com/package/@earendil-works/pi-durable) (`^1.6.0`) to the [AG-UI](https://docs.ag-ui.com/) protocol (`1.0`).
 
 Pi Durable storage remains the sole source of truth for conversation history, tool tasks, queued input (`pi.inbox`), compaction, `ContextEdit`s, `ToolPark` signals, and crash recovery. Frontend clients speak standard AG-UI (`@ag-ui/client` `HttpAgent`, CopilotKit, or TanStack AI client) without importing Pi Durable or Chord types.
 
@@ -9,7 +9,7 @@ Pi Durable storage remains the sole source of truth for conversation history, to
 1. **Zero per-token write amplification** — Ephemeral `pi.live` token deltas are served from a bounded in-memory ring with epoch-stamped cursors (`v1.<epoch>.<seq>`), never written back into Pi Durable's primary storage commit line. Same-epoch reconnects replay exact deltas; cross-epoch (process restart) or evicted slow cursors resync cleanly from `Conversation.context()`.
 2. **Watch-coalescing-safe causal run boundaries** — Uses `Harness.observeConversation` (Session-line synchronous revisions), `ConversationTranscript` gap-filling for `ConversationWindow` eviction, and `Submission.wait()` (`settled.answer` ceiling) so 0ms runs never hang, queued `followUp` runs never bleed into an earlier run, and `afterRun` hooks do not stall AG-UI completion.
 3. **Exact live ↔ snapshot ID conservation** — Assistant and reasoning messages use `msg-task-<taskId>` (from `live.run.taskId` while streaming and `entry.byTaskId` once committed), tool results use `msg-tool-<toolCallId>`, and user messages preserve client IDs via `agui.user` entries. `defaultApplyEvents(stream)` and `Conversation.context()` snapshots converge to identical messages and IDs.
-4. **Native suspendable HITL (`ToolPark` + `ApprovalSignal`)** — `requestToolApproval()` parks tools via Pi Durable's native `{ sleep: { signals } }` rather than holding an in-memory Promise, consuming zero `TaskRecord.restarts` across process restarts. `RUN_FINISHED(outcome: "interrupt")` waits until the tool task is durably `sleeping`.
+4. **Native suspendable HITL (`ToolPark` + `ApprovalSignal`)** — `requestToolApproval()` returns a sleep park compatible with both Pi Durable 1.6.0 and the tagged format introduced in 1.6.1. Return it unchanged from your tool. `RUN_FINISHED(outcome: "interrupt")` waits until the tool task is durably `sleeping`.
 5. **Pull-based backpressure & strict AG-UI 1.0 wire sanitization** — `toSseResponse` uses Web Streams `pull()` with bounded per-subscriber queues (resyncing on overflow without dropping terminal events) and strips all non-spec fields via `stripToSpec()`.
 
 ## Installation

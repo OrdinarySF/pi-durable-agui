@@ -6,10 +6,10 @@ import {
   defineSignal,
   type Conversation,
   type Harness,
+  type SignalKey,
   type SignalToken,
   type TaskId,
   type ToolExecutionApi,
-  type ToolPark,
 } from "@earendil-works/pi-durable";
 
 export type ApprovalDecision = "approved" | "declined";
@@ -86,8 +86,13 @@ export type RequestToolApprovalOptions = {
   readonly until?: number;
 };
 
+type ApprovalSleep = {
+  readonly signals: readonly SignalKey<ApprovalSignalPayload>[];
+  readonly until?: number;
+};
+
 export type ToolApprovalOutcome =
-  | Extract<ToolPark, { readonly sleep: unknown }>
+  | (ApprovalSleep & { readonly kind: "sleep"; readonly sleep: ApprovalSleep })
   | {
       readonly decision: ApprovalDecision;
       readonly payload?: JsonValue;
@@ -108,7 +113,7 @@ export async function requestToolApproval(
 ): Promise<ToolApprovalOutcome> {
   const signalState = await api.readSignal(ApprovalSignal, api.callId, context);
   if (signalState !== undefined) {
-    if ("expired" in signalState) {
+    if (!("value" in signalState)) {
       return { decision: "declined", expired: true };
     }
     return {
@@ -135,12 +140,12 @@ export async function requestToolApproval(
     }
   }, context);
 
-  return {
-    sleep: {
-      signals: [ApprovalSignal.key(api.callId)],
-      ...(options.until !== undefined ? { until: options.until } : {}),
-    },
+  // Pi 1.6.0 and existing callers read `sleep`; Pi 1.6.1+ reads the tagged, flat fields.
+  const sleep = {
+    signals: [ApprovalSignal.key(api.callId)],
+    ...(options.until !== undefined ? { until: options.until } : {}),
   };
+  return { kind: "sleep", ...sleep, sleep };
 }
 
 export function toApprovalInterrupt(callId: string, call: HeldApprovalCall): Interrupt {

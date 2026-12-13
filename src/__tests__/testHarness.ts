@@ -387,17 +387,16 @@ export function createTestRegistry(hooks?: { readonly onToolRun?: (name: string)
     replay: "safe",
     execute: async (args, api, context) => {
       const existing = await api.readSignal(ContinueSignal, args.signalKey, context);
-      if (existing !== undefined && !("expired" in existing)) {
+      if (existing !== undefined && "value" in existing) {
         return {
           output: [{ type: "text", text: `Resumed with note: ${existing.value.note}` }],
         };
       }
-      return {
-        sleep: {
-          checkpoint: { waiting: true },
-          signals: [ContinueSignal.key(args.signalKey)],
-        },
+      const sleep = {
+        checkpoint: { waiting: true },
+        signals: [ContinueSignal.key(args.signalKey)],
       };
+      return { kind: "sleep", ...sleep, sleep } as const;
     },
   });
 
